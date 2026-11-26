@@ -562,24 +562,22 @@ If INITIAL-PROMPT is given, it is sent after CALLBACK is called."
 (defun opencode-toggle-mcp ()
   "Completing read to select an MCP to toggle."
   (interactive)
-  (opencode-api-mcps mcps
-    (let ((mcp (opencode--annotated-completion
-                "MCP: "
-                (cl-loop for mcp in mcps
-                         for (mcp-name . mcp-info) = mcp
-                         collect (list (symbol-name mcp-name)
-                                       mcp-name
-                                       (pcase (alist-get 'status mcp-info)
-                                         ("connected" "🟢 connected")
-                                         ("disabled"  "⚪ disabled")
-                                         ("failed"    "🔴 failed")))))))
-      (pcase (map-nested-elt mcps `(,mcp status))
-        ("connected" (opencode-api-disable-mcp (mcp)
-                                               _res
-                                               (message "Disabled %s" mcp)))
-        ("disabled" (opencode-api-enable-mcp (mcp)
-                                             _res
-                                             (message "Enabled %s" mcp)))))))
+  (opencode-api-mcps res
+    (let* ((mcps (mapcar (lambda (m)
+                           (cons (alist-get 'name m)
+                                 (map-nested-elt m '(status status))))
+                         res))
+           (mcp (opencode--annotated-completion
+                 "MCP: "
+                 (cl-loop for (name . status) in mcps
+                          collect (list name name
+                                        (pcase status
+                                          ("connected" "🟢 connected")
+                                          ("disabled"  "⚪ disabled")
+                                          ("failed"    "🔴 failed")))))))
+      (pcase (cdr (assoc mcp mcps))
+        ("connected" (opencode-api-disconnect-mcp (mcp) _res (message "Disabled %s" mcp)))
+        (_ (opencode-api-connect-mcp (mcp) _res (message "Enabled %s" mcp)))))))
 
 (defun opencode-fork-session ()
   "Fork the current session from the message at point.

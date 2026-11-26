@@ -107,7 +107,7 @@ which location query parameter (if any) is appended to PATH."
                            (goto-char (point-max))
                            (insert "ERROR: " error-msg "\n"))))
                      (if opencode--event-subscription
-                         (error error-msg)
+                         (error "%s" error-msg)
                        (error "Not connected to opencode"))))))))
 
   (cl-defun opencode-api--wrap (method path &key elisp-macro-name nodata location)

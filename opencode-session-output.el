@@ -35,6 +35,13 @@ Shown outputs can still be folded manually with `hs-toggle-hiding'."
                          (symbol :tag "Tool name")))
   :group 'opencode)
 
+(defcustom opencode-show-input-markup t
+  "Whether session buffers show the Markdown markup of sent prompts.
+Markup of the rest of the output is always hidden, and of the prompt
+being written always shown."
+  :type 'boolean
+  :group 'opencode)
+
 (defface opencode-request-margin-highlight
   '((t :inherit outline-1 :height reset))
   "OpenCode margin face to apply to user requests."
@@ -177,12 +184,20 @@ Ignore comint's fields, which truncate Markdown's line motion."
   (let ((inhibit-field-text-motion t))
     (font-lock-default-fontify-region start end loudly))
   (opencode--render-latex start end)
-  ;; Show all markup of the input being written.
-  (when-let* ((process (get-buffer-process (current-buffer)))
-              (input-start (max start (process-mark process)))
-              ((< input-start end)))
-    (with-silent-modifications
-      (remove-list-of-text-properties input-start end '(invisible)))))
+  (with-silent-modifications
+    ;; Show all markup of the input being written.
+    (when-let* ((process (get-buffer-process (current-buffer)))
+                (input-start (max start (process-mark process)))
+                ((< input-start end)))
+      (remove-list-of-text-properties input-start end '(invisible)))
+    ;; And of sent input, if wanted.
+    (when opencode-show-input-markup
+      (let ((pos start))
+        (while (< pos end)
+          (let ((next (next-single-property-change pos 'opencode-input nil end)))
+            (when (get-text-property pos 'opencode-input)
+              (remove-list-of-text-properties pos next '(invisible)))
+            (setq pos next)))))))
 
 (defun opencode--fold-beginning ()
   "Move to the start of the foldable block containing point, if any.
@@ -236,7 +251,9 @@ END defaults to the process marker.  Fold it now unless SHOWN is non-nil."
 
 (defun opencode--highlight-input (&optional _proc _string)
   "Highlight last prompt input."
-  ;; Hide the sent input's markup, as in the rest of the output.
+  (with-silent-modifications
+    (put-text-property comint-last-input-start comint-last-input-end
+                       'opencode-input t))
   (font-lock-flush comint-last-input-start comint-last-input-end)
   (opencode--add-margin comint-last-input-start
                         comint-last-input-end

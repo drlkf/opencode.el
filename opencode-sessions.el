@@ -1,6 +1,6 @@
 ;;; opencode-sessions.el --- Code for managing opencode sessions  -*- lexical-binding: t; -*-
 
-;; Copyright (C) 2025  Scott Zimmermann
+;; Copyright (C) 2026  Scott Zimmermann
 
 ;; Author: Scott Zimmermann <sczi@disroot.org>
 ;; Keywords: internal
@@ -11,33 +11,19 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'comint)
-(require 'magit)
-(require 'mailcap)
+(require 'hideshow)
+(require 'imenu)
+(require 'magit-git)
 (require 'markdown-mode)
 (require 'opencode-api)
 (require 'opencode-common)
 (require 'opencode-convert)
-(require 'opencode-diff-parser)
-(require 'opencode-format-tool-calls)
-(require 'project)
-(require 'vtable)
+(require 'opencode-edit-hooks)
+(require 'opencode-session-input)
+(require 'opencode-session-output)
 (require 'yank-media)
-
-(defvar opencode-session-control-mode-map
-  (define-keymap
-    "r" 'opencode-sessions-redisplay
-    "g" nil
-    "SPC" nil
-    "n" 'opencode-new-session
-    "M" 'opencode-toggle-mcp
-    "v" 'opencode-session-control-toggle-verbose))
-
-(defvar-local opencode-session-control-verbose nil
-  "Toggle whether to display subagents in session control buffer.")
-
-(define-derived-mode opencode-session-control-mode special-mode "Sessions"
-  "Opencode session control panel mode.")
 
 (defun opencode--tab-dispatch ()
   "Cycle session agent, or move to next button if point is on one."
@@ -49,13 +35,17 @@
 (defvar opencode-session-mode-map
   (define-keymap
     "C-c C-y" 'opencode-yank-code-block
+    "C-c y" 'yank-media
     "C-c Y" 'opencode-copy-conversation
     "C-c C-c" 'opencode-abort-session
-    "C-c C-p" 'opencode-respond-permission
+    "C-c C-b" 'opencode-background-all-jobs
+    "C-c C-p" 'opencode-respond
     "C-c x" 'opencode-kill-session
     "<backtab>" 'backward-button
     "TAB" 'opencode--tab-dispatch
-    "C-c r" 'opencode-rename-session
+    "RET" 'opencode-send-input
+    "C-<return>" 'opencode-queue-input
+    "C-c R" 'opencode-rename-session
     "C-c n" 'opencode-new-session
     "C-c l" 'opencode-select-session
     "C-c c" 'opencode-select-child-session
@@ -63,112 +53,42 @@
     "C-c t" 'opencode-scroll-to-last-response-start
     "C-c p" 'opencode-open-parent
     "C-c f" 'opencode-add-file
-    "C-c b" 'opencode-add-buffer-dwim
+    "C-c b" 'opencode-btw
+    "C-c B" 'opencode-add-buffer-dwim
     "C-c m" 'opencode-select-model
-    "C-c v" 'opencode-select-variant
+    "C-c g" 'opencode-build-go
+    "M-<tab>" 'opencode-cycle-variant
+    ;; only bind in terminals that can't receive M-<tab>
+    "C-M-i" '(menu-item "" opencode-cycle-variant
+              :filter (lambda (cmd) (unless (display-graphic-p) cmd)))
+    "M-<backtab>" 'opencode-cycle-variant-backwards
+    "M-S-<iso-lefttab>" 'opencode-cycle-variant-backwards
+    "M-S-<tab>" 'opencode-cycle-variant-backwards
+    "ESC <backtab>" 'opencode-cycle-variant-backwards
     "C-c M" 'opencode-toggle-mcp
+    "C-c s" 'opencode-sidebar-toggle
     "C-c F" 'opencode-fork-session
-    "C-c R" 'opencode-revert-message
+    "C-c r" 'opencode-revert-message
+    "C-c e" 'opencode-ediff-turn
+    "C-c C-x n" 'opencode-next-connection
+    "C-c C-x p" 'opencode-prev-connection
+    "C-c C-x c" 'opencode-list-connections
     "/" 'opencode-insert-slash-command
-    "@" 'opencode-add-subagent))
+    "@" 'opencode-add-mention))
 
 (with-eval-after-load 'evil
   (declare-function evil-define-key* "evil-core")
-  (evil-define-key* 'normal opencode-session-control-mode-map
-    "r" 'opencode-sessions-redisplay
-    "n" 'opencode-new-session
-    "gv" 'opencode-session-control-toggle-verbose)
   (evil-define-key* 'insert opencode-session-mode-map
-    "@" 'opencode-add-subagent
-    "/" 'opencode-insert-slash-command))
-
-(defvar-local opencode-session-id nil
-  "Session id for the current opencode session buffer.")
-
-(defvar-local opencode-session-tokens 0
-  "Tokens consumed by the current session.")
-
-(defvar-local opencode-session-status "idle"
-  "Status of the current opencode session (busy or idle).")
-
-(defvar-local opencode--table-scan-marker nil
-  "Marker at the unprocessed Markdown in the current assistant text part.")
-
-(defvar-local opencode-session-agent nil
-  "Currently active agent for this buffer's session.")
-
-(defvar-local opencode-session-agents nil
-  "List of agents for the current session.
-Buffer local so we can configure models and variants per agent per session.")
-
-(defvar-local opencode-session-pending-questions nil
-  "Pending questions for this session buffer, awaiting user response.
-When non-nil, contains a cons cell (QUESTION-ID . QUESTIONS-VECTOR).")
+    "@" 'opencode-add-mention
+    "/" 'opencode-insert-slash-command)
+  (evil-define-key* 'normal opencode-session-mode-map
+    (kbd "RET") 'opencode-send-input
+    (kbd "C-<return>") 'opencode-queue-input))
 
 (defvar-local opencode-session-pending-permission nil
   "Pending permission requests for this session buffer, as a list of plists.
 Each plist has keys :id, :session-id, :type, :title, and :marker.
 Requests are processed FIFO.")
-
-(defvar-local opencode--temp-files nil
-  "Temporary files to delete after sending or killing a session buffer.")
-
-(defvar-local opencode--files-edited-this-turn nil
-  "Files edited by opencode during the current turn.")
-
-(defvar-local opencode--skip-files-finished-editing-hook-on-next-idle nil
-  "Non-nil means the next session idle should not run finished-editing hooks.")
-
-(defvar opencode-session-buffers
-  (make-hash-table :test 'equal)
-  "A mapping of session ids to Emacs buffers.")
-
-(defvar-local opencode--tool-calls-displayed nil
-  "A hash table containing all callID that have already been displayed.")
-
-(defvar-local opencode--tool-call-info nil
-  "A hash table mapping in-flight tool callID to (NAME . INPUT).")
-
-(defvar-local opencode-last-response-start nil
-  "Position of the start of the latest assistant text block.")
-
-(defvar-local opencode-session--last-block nil
-  "Cons (KIND . KEY) of the most recently opened streaming block.
-KIND is \\='text or \\='reasoning; KEY is (ASSISTANT-MESSAGE-ID . ORDINAL).
-Used to detect new blocks for spacing, margins, and table-scan setup.")
-
-(defvar-local opencode-session--synced-agent nil
-  "Id of the agent most recently confirmed set on the server for this session.")
-
-(defvar-local opencode-session--synced-model nil
-  "Model.Ref most recently confirmed set on the server for this session.")
-
-(defmacro opencode--with-session-buffer (session-id &rest body)
-  "Run BODY in the live session buffer for SESSION-ID."
-  (declare (indent 1))
-  `(when-let ((buffer (gethash ,session-id opencode-session-buffers)))
-     (when (buffer-live-p buffer)
-       (with-current-buffer buffer
-         ,@body))))
-
-(defun opencode-cycle-session-agent ()
-  "Switch to the next agent in `opencode-session-agents'."
-  (interactive)
-  (let* ((id (alist-get 'id opencode-session-agent))
-         (agents opencode-session-agents)
-         (pos (and id (cl-position-if
-                       (lambda (agent)
-                         (equal id (alist-get 'id agent)))
-                       agents))))
-    (when pos
-      (setcar (nthcdr pos agents) opencode-session-agent)
-      (when-let ((next (seq-find
-                        (lambda (agent)
-                          (string= "primary" (alist-get 'mode agent)))
-                        (append (nthcdr (1+ pos) agents)
-                                (seq-take agents (1+ pos))))))
-        (setq opencode-session-agent next))))
-  (force-mode-line-update))
 
 (defun opencode--session-buffer-p (buf)
   "Return non-nil if BUF is a opencode session buffer.
@@ -184,105 +104,126 @@ Accepts (\"name\" . buffer) to work as a read-buffer predicate."
   (switch-to-buffer
    (read-buffer "Switch to: " nil t 'opencode--session-buffer-p)))
 
-(defun opencode-consult-sessions ()
-  "Run `consult-line-multi' across all open opencode sessions."
-  (interactive)
-  (if (require 'consult nil t)
-      (progn
-        (declare-function consult-line-multi "consult")
-        (consult-line-multi '(:predicate opencode--session-buffer-p)))
+(defun opencode-consult-sessions (all)
+  "Run `consult-line-multi' across open opencode sessions of the current project.
+With prefix arg ALL, search all open opencode sessions."
+  (interactive "P")
+  (if (fboundp 'consult-line-multi)
+      (let ((root (unless all
+                    (file-name-as-directory
+                     (expand-file-name
+                      (or opencode--project-root
+                          (when-let* ((project (project-current)))
+                            (project-root project))
+                          default-directory))))))
+        (consult-line-multi
+         (list :predicate
+               (lambda (buf)
+                 (and (opencode--session-buffer-p buf)
+                      (or all
+                          (with-current-buffer buf
+                            (equal (opencode--project-root) root))))))))
     (user-error "This requires consult")))
 
 (defun opencode-visit-last-idle ()
   "Open the most recent session to notify as idle."
   (interactive)
   (if opencode-alerted-sessions
-      (opencode-open-session (pop opencode-alerted-sessions))
+      (opencode-open-session (car opencode-alerted-sessions))
     (message "No idle sessions")))
 
-(declare-function opencode-autoconnect "opencode")
+(defconst opencode--session-preview-buffer-name "*opencode-session-preview*"
+  "Name of the buffer previewing a session that isn't open.
+It doesn't start with a space, since `font-lock-mode' won't turn on in
+such buffers.")
 
-(defun opencode-select-session ()
-  "Select and open a session from the current project using completion."
-  (interactive)
-  (opencode-autoconnect
-   (lambda ()
-     (opencode-api-sessions sessions
-       (opencode--select-sessions "Session: "
-                                  (seq-remove (lambda (session)
-                                                (alist-get 'parentID session))
-                                              sessions)
-                                  (format "No sessions in %s" default-directory)
-                                  :pop-to-buffer nil)))))
+(defun opencode--message-text (message)
+  "Return the text parts of MESSAGE joined by blank lines, or nil if none."
+  (when-let* ((texts (cl-loop for item in (alist-get 'content message)
+                              for text = (alist-get 'text item)
+                              when (and (equal (alist-get 'type item) "text")
+                                        (stringp text)
+                                        (not (string-blank-p text)))
+                              collect (string-trim text))))
+    (string-join texts "\n\n")))
 
-(cl-defun opencode--select-sessions (prompt sessions no-sessions-message &key (pop-to-buffer t))
+(declare-function consult--buffer-preview "ext:consult")
+
+(defun opencode--session-preview-state ()
+  "Return a consult preview state function for selecting sessions.
+An open session is previewed by showing its buffer.  Otherwise the text of
+its last assistant message is fetched and shown in a temporary buffer."
+  (let ((buffer-state (consult--buffer-preview))
+        (texts (make-hash-table :test 'equal))
+        (previewed nil))
+    (cl-labels
+        ((preview-buffer ()
+           (or (get-buffer opencode--session-preview-buffer-name)
+               (with-current-buffer
+                   (get-buffer-create opencode--session-preview-buffer-name)
+                 (gfm-view-mode)
+                 (visual-line-mode)
+                 (current-buffer))))
+         (fill (session text)
+           (when-let* ((buffer (get-buffer opencode--session-preview-buffer-name)))
+             (with-current-buffer buffer
+               (let ((inhibit-read-only t))
+                 (erase-buffer)
+                 (insert "# " (opencode--session-title session) "\n\n" text "\n")
+                 (goto-char (point-min))))))
+         (show (session)
+           (let ((id (alist-get 'id session)))
+             (or (opencode--session-buffer id)
+                 (let ((buffer (preview-buffer)))
+                   (setq previewed id)
+                   (if-let* ((text (gethash id texts)))
+                       (fill session text)
+                     (fill session "_Loading…_")
+                     (opencode-api-last-assistant-message (id)
+                         messages
+                       :else (lambda (error-msg)
+                               (when (equal previewed id)
+                                 (fill session (format "_Couldn't fetch: %s_" error-msg))))
+                       (let ((text (or (opencode--message-text (car messages))
+                                       "_No reply yet_")))
+                         (puthash id text texts)
+                         (when (equal previewed id)
+                           (fill session text)))))
+                   buffer)))))
+      (lambda (action session)
+        (prog1 (funcall buffer-state action
+                        (and (eq action 'preview) session (show session)))
+          (when (eq action 'exit)
+            (setq previewed nil)
+            (when-let* ((buffer (get-buffer opencode--session-preview-buffer-name)))
+              (kill-buffer buffer))))))))
+
+(defun opencode--select-sessions (prompt sessions no-sessions-message)
   "Select a session from SESSIONS to open.
 Use PROMPT and display NO-SESSIONS-MESSAGE if SESSIONS is empty.
-POP-TO-BUFFER controls whether to pop to or switch to the session buffer."
+With consult, \\`C-SPC' previews the session under point."
   (if sessions
       (opencode-open-session
        (opencode--annotated-completion
         prompt
         (cl-loop for session in sessions
                  collect (let-alist session
-                           (list .title
+                           (list (opencode--session-title session)
                                  session
                                  (opencode--format-time-ago
                                   (opencode--time-ago
                                    session 'updated))
                                  (opencode--time-ago
-                                  session 'updated)))))
-       :pop-to-buffer pop-to-buffer)
+                                  session 'updated))))
+        :state (when (require 'consult nil t)
+                 (opencode--session-preview-state))
+        :preview-key "C-SPC"))
     (message no-sessions-message)))
 
 (defun opencode-select-idle ()
   "Select a session that hasn't been visited since it went idle."
   (interactive)
   (opencode--select-sessions "Session: " opencode-alerted-sessions "No idle sessions"))
-
-(defun opencode--collect-all-models ()
-  "Collect all models from `opencode-models' as a list.
-Each element is (display-name . model-ref), where model-ref is a Model.Ref
-alist of (id . model-id) (providerID . provider-id)."
-  (mapcar (lambda (model)
-            (let-alist model
-              (list .name `((id . ,.id) (providerID . ,.providerID)) .providerID)))
-          opencode-models))
-
-(defun opencode-select-model ()
-  "Select a model for the current session and agent using completion."
-  (interactive)
-  (unless opencode-session-agent
-    (user-error "not in a session"))
-  (when-let ((model (opencode--annotated-completion
-                     "Model: "
-                     (opencode--collect-all-models))))
-    (setf (alist-get 'model opencode-session-agent) model
-          opencode-last-model model)))
-
-(defun opencode--current-model ()
-  "Return the active Model.Info for this session's agent."
-  (when-let ((id (map-nested-elt opencode-session-agent '(model id))))
-    (seq-find (lambda (model)
-                (and (equal id (alist-get 'id model))
-                     (equal (map-nested-elt opencode-session-agent '(model providerID))
-                            (alist-get 'providerID model))))
-              opencode-models)))
-
-(defun opencode-select-variant ()
-  "Select a variant for the current model."
-  (interactive)
-  (unless opencode-session-agent
-    (user-error "not in a session"))
-  (let ((variants (alist-get 'variants (opencode--current-model))))
-    (if variants
-        (setf (alist-get 'variant (alist-get 'model opencode-session-agent))
-              (opencode--annotated-completion
-               "Variant: "
-               (cl-loop for variant in variants
-                        for id = (alist-get 'id variant)
-                        collect (list id id (format "%s" (alist-get 'settings variant))))))
-      (message "No variants"))))
 
 (defun opencode-select-child-session ()
   "Open a child (subagent) session of the current session."
@@ -296,66 +237,449 @@ alist of (id . model-id) (providerID . provider-id)."
   (interactive)
   (opencode-api-session (opencode-session-id)
       session
-    (opencode-api-session ((alist-get 'parentID session))
-        parent
-      (opencode-open-session parent))))
+    (if-let* ((parent-id (alist-get 'parentID session)))
+        (opencode-api-session (parent-id)
+            parent-session
+          (opencode-open-session parent-session))
+      (message "This session has no parent"))))
 
-(defun opencode-insert-slash-command ()
-  "Insert an opencode slash command."
-  (interactive)
-  (if (= (point) (cdr comint-last-prompt))
-      (let* ((directory (opencode--normalize-directory default-directory))
-             (commands (alist-get directory opencode--slash-commands-by-directory
-                                  nil nil #'string=))
-             (command (opencode--annotated-completion
-                       "Slash command: "
-                       (cl-loop for command in commands
-                                collect (let-alist command
-                                          (list
-                                           .name
-                                           .name
-                                           .description))))))
-        (when command
-          (insert (concat "/" command))))
-    (call-interactively #'self-insert-command)))
+;;; Mode line and header line
 
-(defun opencode--session-status-indicator ()
-  "Return mode line indicator for session status."
+(defun opencode--set-mode-line-option (symbol value)
+  "Set SYMBOL to VALUE and update the mode line of session buffers."
+  (set-default-toplevel-value symbol value)
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (when (derived-mode-p 'opencode-session-mode)
+        (opencode--setup-mode-line))))
+  (force-mode-line-update t))
+
+(defcustom opencode-mode-line-process "%s🤖 %a · %m%V %c %I  "
+  "Format of the session information shown in `mode-line-process'.
+Expanded with `format-spec', so specs take modifiers like %>30t to
+truncate the title to 30 characters.  The specs are:
+
+  %I  busy/idle icon        %i  busy/idle
+  %a  agent                 %m  model
+  %v  variant               %V  variant level as dots, like ●●○
+  %c  percent of the context window used
+  %C  percent of the context window used, as a bar
+  %u  percent of the Claude subscription's 5h usage limit used
+  %U  percent of the Claude subscription's 5h usage limit used, as a bar
+  %r  when the Claude subscription's 5h usage limit resets
+  %T  tokens used           %t  session title
+  %o  session cost          %d  session directory
+  %s  server name, only when connected to more than one
+  %%  a literal percent sign
+
+%u, %U and %r are empty unless the session uses the claude-agent provider
+and it has reported its usage.  %r is also empty once the limit has reset.
+
+Other specs, like %b, are left for the mode line to expand.  Ours take
+precedence over the mode line's %c, %C, %i, %I, %o, %s, %u and %U.
+
+When the mode line is too wide for the window, this is hidden from the
+mode line and shown where `overflow' is in `opencode-header-line-format',
+unless `opencode-overflow-format' is non-nil.  Ignored when `opencode-mode-line-format' is non-nil.
+
+This and `opencode-header-line-format', `opencode-overflow-format' and
+`opencode-mode-line-format' can also be a function, called with no
+arguments in the session buffer on each mode line update, that returns
+the value to use.  For example, it could return a different value when
+`opencode-claude-subscription-p'.  It should be fast."
+  :type '(choice string function)
+  :group 'opencode)
+
+(defcustom opencode-header-line-format '(overflow)
+  "Format of the header line of session buffers.
+A list whose elements are strings expanded like
+`opencode-mode-line-process', other mode line constructs, and the
+symbols:
+
+  `right-align'  right-align everything after it
+  `overflow'     `opencode-overflow-format', or `opencode-mode-line-process'
+                 if that is nil, when `opencode-mode-line-process' didn't
+                 fit in the mode line
+
+The header line is hidden when it would be blank, so the default only
+shows one when the mode line overflows.  Can also be a function
+returning the list, see `opencode-mode-line-process'."
+  :type '(choice (repeat (choice string
+                                 (const right-align)
+                                 (const overflow)
+                                 sexp))
+          function)
+  :group 'opencode)
+
+(defcustom opencode-overflow-format '("%d %o%U%r" right-align  "%s🤖 %a · %m%V %T %c %I ")
+  "What `overflow' in `opencode-header-line-format' shows, or nil.
+It's shown when `opencode-mode-line-process' is hidden from the mode
+line because the mode line is too wide.  When nil,
+`opencode-mode-line-process' is shown.  Otherwise a list like
+`opencode-header-line-format', except without `overflow'.  A
+`right-align' in it right-aligns the rest of the header line.  Can also
+be a function returning one of these, see `opencode-mode-line-process'."
+  :type '(choice (const :tag "Show opencode-mode-line-process" nil)
+          (repeat (choice string
+                          (const right-align)
+                          sexp))
+          function)
+  :group 'opencode)
+
+(defcustom opencode-mode-line-format nil
+  "Format of the whole mode line of session buffers, or nil.
+When nil, the global `mode-line-format' is used, with session information
+in `opencode-mode-line-process'.  Otherwise a list like
+`opencode-header-line-format', except without `overflow', which replaces
+the mode line and makes `opencode-mode-line-process' unused.  Can also be
+a function returning one of these, see `opencode-mode-line-process'."
+  :type '(choice (const :tag "Use mode-line-format" nil)
+          (repeat (choice string
+                          (const right-align)
+                          sexp))
+          function)
+  :initialize #'custom-initialize-default
+  :set #'opencode--set-mode-line-option
+  :group 'opencode)
+
+(defvar opencode--mode-line-measuring nil
+  "Non-nil while measuring the mode line, so it includes everything.")
+
+(defun opencode-claude-subscription-p (&optional session)
+  "Return non-nil if SESSION uses the claude-agent provider.
+SESSION defaults to the current session buffer's session.  For use in
+functions that are the value of `opencode-mode-line-process' and the
+other mode line and header line options."
+  (equal (map-nested-elt (or session opencode-session-agent)
+                         '(model providerID))
+         "claude-agent"))
+
+(defun opencode--option-value (value)
+  "Return VALUE, or the result of calling it if it's a function."
+  (if (functionp value) (funcall value) value))
+
+(defun opencode--status-icon (status)
+  "Return the icon of a session with STATUS, busy or idle."
+  (pcase status
+    ("busy" "⏳")
+    ("idle" "🚀")))
+
+(defun opencode--agent-label (agent)
+  "Return the name shown for AGENT, an Agent.Info."
+  (let-alist agent
+    (pcase (or .name .id "-")
+      ("Planner-Sisyphus" "Planner")
+      (name name))))
+
+(defun opencode--format-specs (&optional face)
+  "Return the `format-spec' specs for the current session's mode line.
+FACE is the face of the line they're shown in, for the background of the
+context bar.  Values are marked with the `opencode--spec' property, so
+their percent signs can be escaped after `format-spec' truncates them.
+Values that are expensive to compute are functions, called only when used."
   (let-alist opencode-session-agent
-    (let* ((agent (pcase .name
-                    ("Planner-Sisyphus" "Planner")
-                    (name name)))
-           (model (opencode--current-model))
-           (variant (map-nested-elt opencode-session-agent '(model variant)))
-           (status (pcase opencode-session-status
-                     ("busy" "⏳")
-                     ("idle" "🚀")
-                     (_ "")))
-           (context-limit (map-nested-elt model '(limit context)))
-           (context-used (if context-limit
-                             (* 100 (/ (float opencode-session-tokens) context-limit))
-                           0)))
-      (if (< (window-width) 115)
-          (format "[🤖 %s] %.0f%%%% %s  " agent context-used status)
-        (format "[🤖 %s - %s] %.0f%%%% %s  "
-                agent
-                (concat (alist-get 'name model)
-                        (when variant
-                          (propertize (format " %s" variant)
-                                      'face '(bold opencode-request-margin-highlight))))
-                context-used status)))))
+    (let* ((model (opencode--current-model))
+           (limit (map-nested-elt model '(limit context)))
+           (context (if (and (numberp limit) (> limit 0))
+                        (* 100 (/ (float opencode-session-tokens) limit))
+                      0))
+           ;; Only claude-agent reports it, it'd be misleading for others
+           (claude (opencode-claude-subscription-p))
+           (usage (and claude (opencode--claude-five-hour-utilization)))
+           (reset (and claude (opencode--claude-window-reset-text
+                               (opencode--claude-five-hour-window))))
+           (mark (lambda (value)
+                   (let ((value (copy-sequence (or value ""))))
+                     (put-text-property 0 (length value) 'opencode--spec t value)
+                     value))))
+      (mapcar
+       (pcase-lambda (`(,char . ,value))
+         (cons char (if (functionp value)
+                        (lambda () (funcall mark (funcall value)))
+                      (funcall mark value))))
+       `((?I . ,(opencode--status-icon opencode-session-status))
+         (?i . ,opencode-session-status)
+         (?a . ,(opencode--agent-label opencode-session-agent))
+         (?m . ,(alist-get 'name model))
+         (?v . ,(when (and .model.variant
+                           (not (equal .model.variant "default")))
+                  (concat " " .model.variant)))
+         (?V . ,(when-let* ((ids (mapcar (lambda (variant) (alist-get 'id variant))
+                                         (alist-get 'variants model)))
+                            ((length> ids 1))
+                            (pos (cl-position .model.variant ids :test #'equal)))
+                  (concat " " (make-string pos ?●)
+                          (make-string (- (length ids) 1 pos) ?○))))
+         (?c . ,(format "%.0f%%" context))
+         (?C . ,(lambda () (opencode--usage-bar (/ context 100) face)))
+         (?u . ,(when usage (format "%d%%" (round (* 100 usage)))))
+         (?U . ,(lambda () (when usage (opencode--usage-bar usage face))))
+         (?r . ,(when reset (concat " " reset)))
+         (?T . ,(opencode--format-tokens opencode-session-tokens))
+         (?o . ,(when (plusp opencode-session-cost)
+                  (format "$%.2f" opencode-session-cost)))
+         (?t . ,opencode-session-title)
+         (?d . ,(abbreviate-file-name default-directory))
+         (?s . ,(when-let* ((label (opencode--server-label)))
+                  (concat label " "))))))))
+
+(defun opencode--mode-line-expand (string &optional specs)
+  "Expand STRING with SPECS, by default `opencode--format-specs'.
+The result is a mode line construct, so percent signs from specs and a
+literal %% are escaped, and other specs are left for the mode line."
+  (let ((result (format-spec (string-replace "%%" "%%%%" string)
+                             (or specs (opencode--format-specs))
+                             'ignore))
+        (start 0))
+    (while (setq start (string-search "%" result start))
+      (if (get-text-property start 'opencode--spec result)
+          (setq result (concat (substring result 0 start) "%" (substring result start))
+                start (+ start 2))
+        ;; skip the mode line's own construct, or an escaped %%
+        (setq start (+ start 2))))
+    result))
+
+(defun opencode--mode-line-overflow-p ()
+  "Return non-nil if `opencode-mode-line-process' goes in the header line."
+  (and (not opencode--mode-line-measuring)
+       (not (opencode--option-value opencode-mode-line-format))
+       (window-parameter nil 'opencode-overflow)))
+
+(defun opencode--line-face (line)
+  "Return the face of LINE, `mode-line' or `header-line', in this window.
+It's the active or inactive variant, depending on whether the window is
+selected."
+  (let ((active (mode-line-window-selected-p)))
+    (pcase line
+      ('mode-line (if active 'mode-line-active 'mode-line-inactive))
+      ('header-line (if active 'header-line-active 'header-line-inactive))
+      (_ line))))
+
+(defun opencode--mode-line-process ()
+  "Return `opencode-mode-line-process' expanded, if shown in the mode line."
+  (if (or (opencode--option-value opencode-mode-line-format)
+          (opencode--mode-line-overflow-p))
+      ""
+    (opencode--mode-line-expand
+     (opencode--option-value opencode-mode-line-process)
+     (opencode--format-specs (opencode--line-face 'mode-line)))))
+
+(defun opencode--render-format (format face)
+  "Return FORMAT, a list of mode line elements, as a mode line construct.
+Strings are expanded with `opencode--format-specs', and `right-align' and
+`overflow' are handled as in `opencode-header-line-format'.  FACE is the
+face it's shown in, for measuring."
+  (let* ((specs (opencode--format-specs (opencode--line-face face)))
+         ;; Splice in the overflow first, so a `right-align' in
+         ;; `opencode-overflow-format' aligns the rest of the line
+         (format (mapcan
+                  (lambda (element)
+                    (cond ((not (eq element 'overflow)) (list element))
+                          ((not (opencode--mode-line-overflow-p)) nil)
+                          ((when-let* ((overflow (opencode--option-value
+                                                  opencode-overflow-format)))
+                             (copy-sequence (remq 'overflow overflow))))
+                          (t (list (opencode--option-value
+                                    opencode-mode-line-process)))))
+                  format))
+         (convert
+          (lambda (element)
+            (if (stringp element)
+                (opencode--mode-line-expand element specs)
+              element)))
+         (tail (memq 'right-align format))
+         (left (mapcar convert (take (- (length format) (length tail)) format)))
+         (right (mapcar convert (remq 'right-align (cdr tail)))))
+    (if tail
+        `("" ,@left ,(opencode--right-align-space right face) ,@right)
+      `("" ,@left))))
+
+(defun opencode--mode-line ()
+  "Return the mode line for `opencode-mode-line-format'.
+It's the global `mode-line-format' if that's a function returning nil."
+  (if-let* ((format (opencode--option-value opencode-mode-line-format)))
+      (opencode--render-format format 'mode-line)
+    (default-value 'mode-line-format)))
+
+(defun opencode--header-line ()
+  "Return the header line for `opencode-header-line-format'."
+  (opencode--render-format (opencode--option-value opencode-header-line-format)
+                           'header-line))
+
+(defun opencode--update-header-line (window)
+  "Show or hide the header line of WINDOW, which shows a session buffer.
+It overflows the mode line when `opencode-mode-line-process' doesn't fit,
+and is hidden when blank.  For `pre-redisplay-functions'."
+  (when (and (windowp window) (window-live-p window)
+             (eq (window-buffer window) (current-buffer)))
+    (let* ((overflow
+            (and (not (opencode--option-value opencode-mode-line-format))
+                 mode-line-format
+                 (> (let ((opencode--mode-line-measuring t))
+                      (string-pixel-width
+                       (format-mode-line mode-line-format 'mode-line window)))
+                    (- (window-pixel-width window)
+                       (window-right-divider-width window)))))
+           (_ (set-window-parameter window 'opencode-overflow overflow))
+           (header (and (opencode--option-value opencode-header-line-format)
+                        (not (string-blank-p
+                              (format-mode-line '(:eval (opencode--header-line))
+                                                'header-line window)))
+                        '(:eval (opencode--header-line)))))
+      (unless (equal header (window-parameter window 'header-line-format))
+        (set-window-parameter window 'header-line-format header)
+        (set-window-parameter window 'opencode-header (and header t))
+        (force-mode-line-update)))))
+
+(defun opencode--clear-stale-header-lines (frame)
+  "Remove session header lines from windows of FRAME showing other buffers.
+For `window-buffer-change-functions'."
+  (dolist (window (window-list frame 'never))
+    (when (and (window-parameter window 'opencode-header)
+               (not (with-current-buffer (window-buffer window)
+                      (derived-mode-p 'opencode-session-mode))))
+      (set-window-parameter window 'header-line-format nil)
+      (set-window-parameter window 'opencode-header nil)
+      (set-window-parameter window 'opencode-overflow nil))))
+
+(add-hook 'window-buffer-change-functions #'opencode--clear-stale-header-lines)
+
+(defun opencode--setup-mode-line ()
+  "Set up the mode line and header line of a session buffer."
+  (setq-local mode-line-process '(:eval (opencode--mode-line-process)))
+  (if opencode-mode-line-format
+      (setq-local mode-line-format '(:eval (opencode--mode-line)))
+    (kill-local-variable 'mode-line-format))
+  (add-hook 'pre-redisplay-functions #'opencode--update-header-line nil t))
+
+(defun opencode--session-title (session)
+  "Return the title of SESSION, which a new session may not have yet."
+  (or (alist-get 'title session) "Untitled"))
+
+(defun opencode--session-status-icon (session)
+  "Return an icon for SESSION's execution state, or nil if nothing to show.
+A session is busy when its last execution started after the last one
+ended, like the OpenCode app's inbox.  Sessions in
+`opencode-alerted-sessions', which finished but haven't been visited,
+are marked with ✦."
+  (let-alist session
+    (cond ((and .time.busy (or (null .time.idle) (> .time.busy .time.idle)))
+           "⏳")
+          ((seq-find (lambda (alerted) (equal .id (alist-get 'id alerted)))
+                     opencode-alerted-sessions)
+           (if (equal .outcome "failed") "❌" "✦")))))
 
 (defun opencode-session--set-status (session-id status)
   "Set STATUS for the session with SESSION-ID and update modeline."
   (opencode--with-session-buffer session-id
     (setq opencode-session-status status)
+    (opencode--update-pending-input)
     (force-mode-line-update)))
 
-(defun opencode--defer-files-finished-editing-hook (session-id)
-  "Return and clear SESSION-ID's next-idle finished-editing hook skip flag."
-  (opencode--with-session-buffer session-id
-    (prog1 opencode--skip-files-finished-editing-hook-on-next-idle
-      (setq opencode--skip-files-finished-editing-hook-on-next-idle nil))))
+(defvar evil-buffer-regexps)
+
+(defun opencode--dabbrev-project-buffers ()
+  "Return the buffers dabbrev searches: the current project's, but not this one."
+  (when-let* ((project (project-current)))
+    (remq (current-buffer) (project-buffers project))))
+
+(defvar eglot--servers-by-project)
+(declare-function eglot--current-project "eglot")
+(declare-function eglot--capabilities "eglot")
+(declare-function eglot--request "eglot")
+
+(defun opencode--eglot-workspace-symbols (prefix)
+  "Return names of symbols matching PREFIX from the project's Eglot servers.
+Return the symbol `cancelled' if input arrives before every server replies."
+  (catch 'cancelled
+    (seq-uniq
+     (seq-mapcat
+      (lambda (server)
+        (when (plist-get (eglot--capabilities server) :workspaceSymbolProvider)
+          ;; A server that errors, times out or has died contributes
+          ;; nothing, rather than aborting the other servers and capfs.
+          (let ((symbols (condition-case err
+                             (eglot--request server :workspace/symbol
+                                             `(:query ,prefix)
+                                             :immediate t
+                                             :cancel-on-input t
+                                             :cancel-on-input-retval 'cancelled)
+                           (error
+                            (opencode--log-event
+                             "WARNING eglot"
+                             (format "workspace/symbol failed: %S" err))
+                            nil))))
+            (when (eq symbols 'cancelled)
+              (throw 'cancelled 'cancelled))
+            (mapcar (lambda (symbol) (plist-get symbol :name)) symbols))))
+      (gethash (eglot--current-project) eglot--servers-by-project)))))
+
+(defun opencode--eglot-capf ()
+  "Complete the symbol at point from the project's Eglot servers.
+Unlike Eglot's own completion, which needs a position in a file, this
+asks every server for the project for workspace symbols, so it works
+from a session buffer whatever languages the project uses."
+  (when-let* (((bound-and-true-p eglot--servers-by-project))
+              ((gethash (eglot--current-project) eglot--servers-by-project))
+              (bounds (bounds-of-thing-at-point 'symbol)))
+    ;; Query with the symbol at point, not the string the completion
+    ;; style asks for: orderless asks for "", which makes servers like
+    ;; jedi scan everything they can reach.  Servers match the query
+    ;; loosely, so the result is a superset for the style to filter.
+    (let ((query (buffer-substring-no-properties (car bounds) (cdr bounds)))
+          (names 'missing))
+      (list (car bounds) (cdr bounds)
+            (completion-table-dynamic
+             (lambda (_)
+               (when (eq names 'missing)
+                 (let ((result (opencode--eglot-workspace-symbols query)))
+                   ;; Don't memoize a cancelled request.
+                   (unless (eq result 'cancelled)
+                     (setq names result))))
+               (unless (eq names 'missing) names)))
+            :exclusive 'no))))
+
+(declare-function slime--completion-at-point "slime")
+
+(defun opencode--slime-capf ()
+  "Complete the symbol at point from the connected SLIME Lisp."
+  (when (and (fboundp 'slime-connected-p) (slime-connected-p))
+    ;; The Lisp may abort the request (swanky-python does outside Python
+    ;; buffers), which shouldn't stop the remaining capfs.
+    (when-let* ((result (ignore-errors
+                          (slime--completion-at-point))))
+      (if (functionp result)
+          result
+        (append result '(:exclusive no))))))
+
+(declare-function capf-autosuggest-mode "capf-autosuggest")
+
+(defvar-local opencode--project-has-elisp 'unknown
+  "Whether the session's project has Emacs Lisp files, or `unknown'.")
+
+(defun opencode--elisp-capf ()
+  "Complete Emacs Lisp symbols at point, if the project has Emacs Lisp files."
+  (when (eq opencode--project-has-elisp 'unknown)
+    (setq opencode--project-has-elisp
+          (when-let* ((project (project-current)))
+            (seq-some (lambda (file) (string-suffix-p ".el" file))
+                      (project-files project)))))
+  ;; Not `elisp-completion-at-point', which uses ( etc as context for what
+  ;; symbols to complete
+  (when-let* ((opencode--project-has-elisp)
+              (bounds (with-syntax-table emacs-lisp-mode-syntax-table
+                        (bounds-of-thing-at-point 'symbol))))
+    (list (car bounds) (cdr bounds) obarray
+          :predicate (lambda (symbol)
+                       (or (fboundp symbol) (boundp symbol) (facep symbol)))
+          :exclusive 'no)))
+
+;; Emacs 31 hideshow variables, set below along with Emacs 30's.
+(defvar hs-looking-at-block-start-predicate)
+(defvar hs-forward-sexp-function)
+(defvar hs-find-block-beginning-function)
+(defvar hs-inside-comment-predicate)
+(defvar hs-display-lines-hidden)
 
 ;; Markdown's parsers use `line-beginning-position', which comint's output/input
 ;; fields truncate: a fence line ending at the process mark then fails to
@@ -364,12 +688,6 @@ alist of (id . model-id) (providerID . provider-id)."
   "Run `markdown-syntax-propertize' from START to END ignoring fields."
   (let ((inhibit-field-text-motion t))
     (markdown-syntax-propertize start end)))
-
-(defun opencode--markdown-fontify-region (start end &optional loudly)
-  "Fontify START to END like `font-lock-default-fontify-region', ignoring fields.
-LOUDLY is passed through."
-  (let ((inhibit-field-text-motion t))
-    (font-lock-default-fontify-region start end loudly)))
 
 (defun opencode--markdown-font-lock-extend-region-function (start end len)
   "Run `markdown-font-lock-extend-region-function' on START END LEN ignoring fields."
@@ -388,8 +706,8 @@ LOUDLY is passed through."
               comint-input-sender 'opencode--send-input
               comint-highlight-input nil
               left-margin-width (1+ left-margin-width))
-  ;; Set up Markdown's parser and font-lock without replacing comint as the
-  ;; major mode (and losing its process, prompt, and input handling).
+  ;; Set up Markdown's font-lock without replacing comint as the major
+  ;; mode (and losing its process, prompt, and input handling).
   (setq-local markdown-hide-markup t
               markdown-fontify-code-blocks-natively t
               markdown-table-at-point-p-function #'gfm--table-at-point-p)
@@ -398,24 +716,112 @@ LOUDLY is passed through."
   (add-hook 'after-change-functions #'opencode--flush-syntax-before-change nil t)
   (add-hook 'jit-lock-after-change-extend-region-functions
             #'opencode--markdown-font-lock-extend-region-function t t)
-  (add-hook 'font-lock-extend-region-functions
-            #'markdown-font-lock-extend-region t t)
   (setq-local syntax-propertize-function #'opencode--markdown-syntax-propertize
-              font-lock-fontify-region-function #'opencode--markdown-fontify-region)
-  (syntax-propertize (point-max)) ;; Propertize before hooks run, etc.
+              font-lock-fontify-region-function #'opencode--fontify-markdown)
+  (syntax-propertize (point-max))
+  (add-to-invisibility-spec 'markdown-markup)
+  ;; Index user messages instead of Markdown headings.  The index is a
+  ;; cheap text property walk, so rescan it as the session grows,
+  ;; whatever its size.
+  ;; Complete words from the code being discussed, not just other sessions.
+  (setq-local dabbrev-select-buffers-function #'opencode--dabbrev-project-buffers)
+  ;; Before the global capfs, which include tags.
+  (add-hook 'completion-at-point-functions #'opencode--elisp-capf nil t)
+  (add-hook 'completion-at-point-functions #'opencode--eglot-capf nil t)
+  (add-hook 'completion-at-point-functions #'opencode--slime-capf nil t)
+  ;; `comint-completion-at-point' treats almost any word as a partial
+  ;; filename and returns exclusive data, so the global capfs (tags) were
+  ;; never reached.  Drop it, and run filename completion after the
+  ;; global capfs instead; tags is non-exclusive, so this still fires
+  ;; when nothing matches a tag.
+  (remove-hook 'completion-at-point-functions #'comint-completion-at-point t)
+  (add-hook 'completion-at-point-functions #'comint-filename-completion 90 t)
+  ;; History autosuggestions from users' comint setups don't suit session
+  ;; buffers.  Depth 100 runs this after the global `comint-mode-hook'
+  ;; functions, but before `opencode-session-mode-hook', so users can still
+  ;; opt back in there.
+  (add-hook 'comint-mode-hook
+            (lambda ()
+              (when (bound-and-true-p capf-autosuggest-mode)
+                (capf-autosuggest-mode -1)))
+            100 t)
+  (setq-local imenu-create-index-function #'opencode--imenu-create-index
+              imenu-auto-rescan t
+              imenu-auto-rescan-maxout most-positive-fixnum)
+  ;; Unlike markdown-mode, leave the properties of comint's read-only
+  ;; prompt, file buttons and prompt labels alone.
   (setq-local font-lock-defaults
               '(markdown-mode-font-lock-keywords
                 nil nil nil nil
                 (font-lock-multiline . t)
                 (font-lock-syntactic-face-function . markdown-syntactic-face)
-                ;; Unlike markdown-mode, leave rear-nonsticky (comint's
-                ;; read-only prompt), help-echo (file buttons) and display
-                ;; (prompt labels) alone.
-                (font-lock-extra-managed-props
-                 . (composition invisible keymap mouse-face))))
-  (add-to-invisibility-spec 'markdown-markup)
+                (font-lock-extra-managed-props . (composition invisible keymap))))
+  ;; Input typed after hidden markup, like a closing fence, would inherit
+  ;; its `invisible', and redisplay skipping it never fontifies it visible.
+  (setq-local text-property-default-nonsticky
+              (cons '(invisible . t) text-property-default-nonsticky))
+  (add-function :filter-return (local 'filter-buffer-substring-function)
+                #'opencode--drop-stray-hidden-fence)
+  (opencode--setup-mode-line)
+  ;; typing while busy starts or ends pending input
+  (add-hook 'after-change-functions #'opencode--update-pending-input nil t)
+  ;; Rendered tables wrap their cells to fit the window.
+  (add-hook 'window-size-change-functions #'opencode--tables-window-size-change nil t)
   (visual-line-mode)
-  (yank-media-handler "\\`image/" #'opencode--yank-image))
+  (yank-media-handler "\\`image/" #'opencode--yank-image)
+  ;; A foldable block starts with a line whose first char has an
+  ;; `opencode-fold' property: a marker at the end of the block.
+  (setq-local hs-block-start-regexp "^."
+              hs-block-end-regexp nil
+              hs-looking-at-block-start-predicate
+              (lambda () (and (get-text-property (point) 'opencode-fold)
+                              (looking-at ".*")))
+              hs-forward-sexp-function
+              (lambda (_) (goto-char (get-text-property (point) 'opencode-fold)))
+              hs-find-block-beginning-function #'opencode--fold-beginning
+              hs-inside-comment-predicate #'ignore
+              ;; comint re-marks output read-only, which would unfold it
+              hs-set-up-overlay
+              (lambda (ov)
+                (overlay-put ov 'modification-hooks nil)
+                ;; redisplay skips a `display' string after invisible
+                ;; text, like markup hidden at the end of the first line
+                (overlay-put ov 'before-string
+                             (concat " " (opencode--fold-label ov)))
+                (overlay-put ov 'display nil))
+              ;; `opencode--fold-label' counts lines without hidden fences
+              hs-display-lines-hidden nil)
+  ;; Emacs 30's hideshow needs comment syntax to enable, then has no
+  ;; per-buffer predicates: it overwrites the variables above, and its
+  ;; equivalents are set after.
+  (setq-local comment-start "<!-- " comment-end " -->")
+  (hs-minor-mode)
+  (setq-local hs-block-start-regexp "^."
+              hs-block-end-regexp "\\`a\\`"
+              hs-c-start-regexp "\\`a\\`"
+              hs-looking-at-block-start-p-func hs-looking-at-block-start-predicate
+              hs-forward-sexp-func hs-forward-sexp-function
+              hs-find-block-beginning-func hs-find-block-beginning-function)
+  ;; Evil picks a buffer's initial state from its minor modes before its
+  ;; major mode, so a minor mode like `hs-minor-mode' (normal state in
+  ;; evil-collection) would override comint's insert state.  Buffer name
+  ;; rules are checked first, so always start in insert state.
+  (setq-local evil-buffer-regexps '(("" . insert))))
+
+(defun opencode--drop-stray-hidden-fence (text)
+  "Return TEXT without a hidden opening fence line it starts with.
+Point drawn at the start of a code block can be before its hidden
+opening fence, so a copy starting there would include the fence by
+accident.  Keep it if TEXT also ends with a hidden fence: the whole
+block was copied on purpose."
+  (let ((fence "[`~]\\{3,\\}"))
+    (if (and (string-match-p (concat "\\`" fence ".*\n") text)
+             (get-text-property 0 'invisible text)
+             (not (and (string-match (concat "^" fence "[ \t]*\n?\\'") text)
+                       (> (match-beginning 0) 0)
+                       (get-text-property (match-beginning 0) 'invisible text))))
+        (substring text (1+ (string-search "\n" text)))
+      text)))
 
 (defun opencode-yank-code-block ()
   "Yank the code inside the markdown code block under point."
@@ -431,8 +837,8 @@ LOUDLY is passed through."
 
 (defun opencode-copy-conversation ()
   "Copy the current conversation as a Markdown transcript.
-The transcript is built from raw session messages, so hidden tool output is
-included regardless of `opencode-show-tool-output'.
+The transcript is built from raw session messages, so it includes tool
+output that isn't displayed in the session buffer, such as edit results.
 
 Useful if you have separate usage limits for opencode vs webchat, so you can let
 it gather context and start a plan in opencode, and then iterate on the plan
@@ -441,13 +847,59 @@ in webchat."
   (unless opencode-session-id
     (user-error "Not in an OpenCode session"))
   (message "Fetching conversation...")
-  (opencode-api-session-messages (opencode-session-id)
+  (opencode-api-all-messages (opencode-session-id)
       messages
-    (let ((transcript (opencode--conversation-to-markdown (reverse messages))))
+    (let ((transcript (opencode--conversation-to-markdown messages)))
       (kill-new transcript)
       (message "Copied conversation (%d messages, %d characters)"
                (length messages)
                (length transcript)))))
+
+(defconst opencode--btw-instructions
+  (concat "The user is asking a quick side question about the conversation so far. "
+          "Answer directly and concisely in markdown from what you already know. "
+          "Do not call any tools and do not take any actions.")
+  "Instructions sent before a side question.
+The generate endpoint exposes the session's tools but runs no tool loop, so a
+tool call would give an empty answer.")
+
+(defun opencode--show-btw-answer (question answer)
+  "Pop up a new buffer showing ANSWER to QUESTION."
+  (let ((buffer (generate-new-buffer
+                 (format "*OpenCode btw: %s*"
+                         (truncate-string-to-width
+                          (string-clean-whitespace question) 50 nil nil t))))
+        (opencode-open-same-window nil))
+    (with-current-buffer buffer
+      (insert "> " (string-replace "\n" "\n> " question) "\n\n" answer "\n")
+      (gfm-view-mode)
+      (visual-line-mode)
+      (goto-char (point-min)))
+    (opencode--switch-to-buffer buffer)))
+
+(defun opencode-btw (question)
+  "Ask QUESTION about the current session without adding to its conversation.
+The answer opens in a new buffer.  It can be asked while the session is busy,
+then only sees the conversation up to the response in progress."
+  (interactive
+   (progn
+     (unless opencode-session-id
+       (user-error "Not in an OpenCode session"))
+     (list (read-string "Side question: "))))
+  (when (string-blank-p question)
+    (user-error "No question given"))
+  (message "Asking side question...")
+  ;; Don't sync the agent, switching it would record a message in the session.
+  (opencode-api-session-generate (opencode-session-id)
+      `((prompt . ,(concat opencode--btw-instructions "\n\n" question)))
+      result
+    :else (lambda (error-msg)
+            (message "Side question failed: %s" error-msg))
+    (let ((answer (string-trim (or (alist-get 'text result) ""))))
+      (if (string-empty-p answer)
+          (message "No answer to side question, the model may have tried to call a tool")
+        (message nil)
+        (opencode--show-btw-answer question answer)))))
 
 (defun opencode-kill-session (&optional session)
   "Kill SESSION."
@@ -460,888 +912,473 @@ in webchat."
     (unless session
       (kill-buffer (current-buffer)))))
 
-(defun opencode--highlight-input (&optional _proc _string)
-  "Highlight last prompt input."
-  (opencode--add-margin comint-last-input-start
-                        comint-last-input-end
-                        'opencode-request-margin-highlight))
-
-(defun opencode--mimetype (file)
-  "Return guess of mimetype for FILE."
-  (pcase (file-name-extension file)
-    ((or "org" "ts" (pred null)) "text/plain")
-    (ext (or (mailcap-extension-to-mime ext)
-             "text/plain"))))
-
-(defun opencode--insert-label (name part)
-  "Insert a label showing NAME that sends PART with the prompt.
-The label is a single character, so it is deleted as a unit, and undo
-restores it together with PART."
-  (insert (propertize "￼"
-                      'display (propertize name 'face 'markdown-inline-code-face)
-                      'opencode-label-name name
-                      'opencode-part part)))
-
-(defun opencode--code-span (text)
-  "Return TEXT as a Markdown code span."
-  (let ((delimiter (make-string (1+ (opencode--longest-backtick-run text)) ?`))
-        (padding (if (or (string-prefix-p "`" text)
-                         (string-suffix-p "`" text))
-                     " "
-                   "")))
-    (concat delimiter padding text padding delimiter)))
-
-(defun opencode--input-text-and-parts (start end)
-  "Return (TEXT . PARTS) for the input between START and END.
-PARTS are those of the labels in the input, which TEXT shows as code."
-  (let ((pos start)
-        chunks
-        parts)
-    (while (< pos end)
-      (if-let ((name (get-text-property pos 'opencode-label-name)))
-          (progn
-            (push (opencode--code-span name) chunks)
-            (push (get-text-property pos 'opencode-part) parts)
-            (cl-incf pos))
-        (let ((next (next-single-property-change pos 'opencode-part nil end)))
-          (push (buffer-substring-no-properties pos next) chunks)
-          (setq pos next))))
-    (cons (apply #'concat (nreverse chunks))
-          ;; a label yanked twice shares its part
-          (delete-dups (nreverse parts)))))
-
-(defun opencode--add-file-to-context (file &optional mime display-name)
-  "Add FILE to context with optional MIME and DISPLAY-NAME."
-  (let* ((display-name (or display-name
-                           (opencode--relative-path-for-display file)))
-         (mime (or mime (opencode--mimetype file)))
-         (url (concat "file://" file)))
-    (opencode--insert-label display-name
-                            `((type . file)
-                              (filename . ,display-name)
-                              (mime . ,mime)
-                              (url . ,url)))
-    (insert " ")))
-
-(defun opencode--image-extension (mime)
-  "Return a file extension for image MIME."
-  (or (cadr (split-string mime "[/;+]" t))
-      "img"))
-
-(defun opencode--yank-image (type data)
-  "Add pasted image DATA of MIME TYPE to the next prompt."
-  (unless (comint-after-pmark-p)
-    (user-error "Images can only be pasted into the current prompt"))
-  (let* ((mime (symbol-name type))
-         (extension (opencode--image-extension mime))
-         (file (make-temp-file "opencode-image-" nil
-                               (concat "." extension))))
-    (condition-case error
-        (progn
-          (let ((coding-system-for-write 'no-conversion))
-            (write-region data nil file nil 'silent))
-          (push file opencode--temp-files)
-          (opencode--add-file-to-context file mime (file-name-nondirectory file)))
-      (error
-       (ignore-errors (delete-file file))
-       (signal (car error) (cdr error))))))
-
-(defun opencode--delete-temp-files (files)
-  "Delete temporary FILES created by opencode."
-  (dolist (file files)
-    (when (and file (file-exists-p file))
-      (ignore-errors (delete-file file)))))
-
 (defun opencode--session-cleanup ()
   "Clean up resources for the current session buffer."
-  (when-let ((process (get-buffer-process (current-buffer))))
+  (when-let* ((process (get-buffer-process (current-buffer))))
     (delete-process process))
   (opencode--delete-temp-files opencode--temp-files)
   (setq opencode--temp-files nil))
 
-(defmacro with-last-opencode-session (&rest body)
-  "Run BODY with the last used opencode session buffer active."
-  `(if opencode-last-session-buffer
-       (if (buffer-live-p opencode-last-session-buffer)
-           (with-current-buffer opencode-last-session-buffer
-             (unless (comint-after-pmark-p)
-               (goto-char (point-max)))
-             ,@body)
-         (user-error "Last selected OpenCode session buffer is no longer active"))
-     (user-error "Open an OpenCode session first")))
+(defvar opencode-session-loaded-functions nil
+  "Abnormal hook run in a session buffer once its session is displayed.
+Each function receives the SESSION-ID.  Events are lost when not
+connected, so this is where to fetch what is pending for the session.")
 
-(defun opencode-add-file (&optional file prompt-directories)
-  "Add a FILE to context, or prompt for file in current project.
-With a prefix argument, show project directories instead of files."
-  (interactive (list nil current-prefix-arg))
-  (with-last-opencode-session
-   (let* ((project (project-current t))
-          (root (project-root project))
-          (all-files (project-files project)))
-     (opencode--add-file-to-context
-      (or file
-          (project--read-file-name
-           project
-           "Add to context"
-           (if prompt-directories
-               (delete root
-                       (delete-dups
-                        (cons
-                         (concat root "./")
-                         (mapcar #'file-name-directory all-files))))
-             all-files)
-           nil
-           'file-name-history))))))
+(defcustom opencode-session-initial-turns 1
+  "How many of its last turns a session shows when it's opened, or nil for all.
+A turn starts at a user message.  When older ones are left out, a button
+at the start of the buffer loads them, see `opencode-load-older-messages'."
+  :type '(choice (const :tag "All" nil) natnum)
+  :group 'opencode)
 
-(defun opencode-add-file-dwim ()
-  "If in Dired, add all marked files, or file at point if none marked.
-Otherwise add the current buffer's file.
-Otherwise prompt for file in current project."
-  (interactive)
-  (if (derived-mode-p 'dired-mode)
-      (if-let (files (dired-get-marked-files))
-          (mapc #'opencode-add-file files)
-        (if-let (file (dired-get-filename nil t))
-            (opencode-add-file file)
-          (user-error "No file at point, and no marked files")))
-    (opencode-add-file (buffer-file-name))))
+(defvar-local opencode--show-older-messages nil
+  "Non-nil if the session buffer shows all messages, not only its last turns.
+Set by `opencode-load-older-messages', it's kept when the session is reloaded.")
 
-(defun opencode-add-buffer-dwim ()
-  "Add current buffer or prompt for one to add."
-  (interactive)
-  (let ((buffer (if opencode-session-id
-                    (read-buffer "Add to context: ")
-                  (buffer-name))))
-    (with-last-opencode-session
-     (opencode--insert-label
-      buffer
-      `((type . text)
-        (text . ,(concat
-                  (format "<buffer name=\"%s\">" buffer)
-                  (with-current-buffer buffer
-                    (buffer-substring-no-properties (point-min) (point-max)))
-                  "</buffer>"))
-        (synthetic . t))))))
+(defvar-local opencode--older-messages-hidden nil
+  "Non-nil if older messages of the session aren't displayed.
+Turns are then numbered from the first displayed, so their numbers aren't shown.")
 
-(defun opencode-add-region ()
-  "Add the active region to context."
-  (interactive)
-  (if (use-region-p)
-      (let ((region (buffer-substring-no-properties (region-beginning)
-                                                    (region-end))))
-        (with-last-opencode-session
-         (opencode--insert-label
-          (format "region: %s"
-                  (truncate-string-to-width region 24 0 nil (truncate-string-ellipsis)))
-          `((type . text)
-            (text . ,(concat "<region>" region "</region>"))
-            (synthetic . t)))
-         (insert " ")))
-    (user-error "No active region")))
+(defun opencode--turn-start-message-p (message revert-message-id)
+  "Return non-nil if MESSAGE is a user message, so starts a turn.
+Not if it's from REVERT-MESSAGE-ID on, which have a staged revert."
+  (and (equal "user" (alist-get 'type message))
+       (not (and revert-message-id
+                 (not (string< (alist-get 'id message) revert-message-id))))))
 
-(defun opencode-add-subagent ()
-  "Insert a subagent mention into the current input."
-  (interactive)
-  (call-interactively #'self-insert-command)
-  (when (comint-after-pmark-p)
-    (let ((subagents (cl-loop for agent in opencode-agents
-                              when (string= "subagent" (alist-get 'mode agent))
-                              collect agent)))
-      (unless subagents
-        (user-error "No subagents available"))
-      (let ((name (opencode--annotated-completion
-                   "Subagent: "
-                   (cl-loop for agent in subagents
-                            collect (let-alist agent
-                                      (list .name .name .description))))))
-        (delete-char -1)
-        (opencode--insert-label (concat "@" name)
-                                `((type . "agent")
-                                  (name . ,name)))))))
+(defun opencode--recent-turns (messages turns &optional revert-message-id)
+  "Return (SHOWN . EARLIER), MESSAGES from the TURNS th last user message on.
+MESSAGES are oldest first, and EARLIER those before SHOWN.  User messages
+from REVERT-MESSAGE-ID on have a staged revert, so don't count.  If there
+are no more than TURNS user messages, all are SHOWN."
+  (let* ((users (cl-loop for message in messages
+                         for index from 0
+                         when (opencode--turn-start-message-p message revert-message-id)
+                         collect index))
+         (start (if (> (length users) turns)
+                    ;; none when TURNS is 0
+                    (or (nth (- (length users) turns) users) (length messages))
+                  0)))
+    (cons (nthcdr start messages) (seq-take messages start))))
 
-(defun opencode-session--sync-agent-and-model (callback)
-  "Ensure the server's session agent and model match the buffer's, then
-call CALLBACK with no arguments."
-  (let-alist opencode-session-agent
-    (cl-flet ((sync-model ()
-                (if (or (opencode--json-falsy .model)
-                        (equal opencode-session--synced-model .model))
-                    (funcall callback)
-                  (opencode-api-set-session-model (opencode-session-id)
-                      `((model . ,.model))
-                      _response
-                    (setq opencode-session--synced-model .model)
-                    (funcall callback)))))
-      (if (equal opencode-session--synced-agent .id)
-          (sync-model)
-        (opencode-api-set-session-agent (opencode-session-id)
-            `((agent . ,.id))
-            _response
-          (setq opencode-session--synced-agent .id)
-          (sync-model))))))
+(defun opencode--fetch-session-messages (session-id revert-message-id then)
+  "Call THEN with the messages of SESSION-ID to display, and earlier ones.
+THEN gets lists SHOWN and EARLIER, oldest first.  Only the last
+`opencode-session-initial-turns' are shown, unless the buffer shows
+older messages.  EARLIER are those fetched that aren't, which are only
+some of the older messages.  REVERT-MESSAGE-ID is as for
+`opencode--recent-turns'."
+  (let ((turns opencode-session-initial-turns))
+    (if (or (not turns) opencode--show-older-messages)
+        (opencode-api--fetch-all-messages
+         session-id (lambda (messages) (funcall then messages nil)))
+      (let ((users 0))
+        (opencode-api--fetch-recent-messages
+         session-id
+         ;; one user message more than shown, so it's known if there are older
+         (lambda (page)
+           (cl-incf users (seq-count (lambda (message)
+                                       (opencode--turn-start-message-p
+                                        message revert-message-id))
+                                     page))
+           (> users turns))
+         (lambda (messages)
+           (pcase-let ((`(,shown . ,earlier)
+                        (opencode--recent-turns messages turns revert-message-id)))
+             (funcall then shown earlier))))))))
 
-(defun opencode-session--prompt-fields (text extra-parts)
-  "Return a plist (:text TEXT :files FILES :agents AGENTS) to send TEXT with
-accumulated EXTRA-PARTS context (file attachments, agent mentions, and
-synthetic text such as added buffers or regions)."
-  (let (files agents texts)
-    (dolist (part extra-parts)
-      (let-alist part
-        (pcase .type
-          ("file" (push `((uri . ,.url) (name . ,.filename)) files))
-          ("agent" (push `((name . ,.name)) agents))
-          ("text" (push .text texts)))))
-    (list :text (string-join (append texts (list text)) "\n\n")
-          :files files
-          :agents agents)))
-
-(defun opencode--send-input (_proc string)
-  "Send STRING as input to current opencode session."
-  (opencode--highlight-input)
-  (opencode--output "\n")
-  ;; STRING is the buffer text of the input, where each label is one character
-  (pcase-let ((`(,string . ,extra-parts)
-               (opencode--input-text-and-parts
-                comint-last-input-start
-                (+ comint-last-input-start (length string))))
-              (temp-files opencode--temp-files)
-              (sent-message nil))
-    (setf opencode--temp-files nil)
-    (cond
-     ((string-prefix-p "/" string)
-      (let* ((space-pos (seq-position string ?\s))
-             (name (substring string 1 space-pos)))
-        (opencode-api-execute-command (opencode-session-id)
-            `((name . ,name)
-              (text . ,(if space-pos (substring string (1+ space-pos)) "")))
-            _response)))
-     ((string-prefix-p "!" string)
-      (opencode-api-execute-shell (opencode-session-id)
-          `((command . ,(substring string 1)))
-          _response))
-     (t
-      (setq sent-message t)
-      (opencode-session--sync-agent-and-model
-       (lambda ()
-         (let ((fields (opencode-session--prompt-fields string extra-parts)))
-           (opencode-api-send-message (opencode-session-id)
-               `((text . ,(plist-get fields :text))
-                 ,@(when (plist-get fields :files)
-                     `((files . ,(plist-get fields :files))))
-                 ,@(when (plist-get fields :agents)
-                     `((agents . ,(plist-get fields :agents)))))
-               _result
-             (opencode--delete-temp-files temp-files)))))))
-    (unless sent-message
-      (opencode--delete-temp-files temp-files))))
-
-(defun opencode-session--send-synthetic-input (string)
-  "Send STRING to the current opencode session.
-Preserve any pending input context while sending STRING as a plain prompt."
-  (let* ((process (get-buffer-process (current-buffer)))
-         (pending-prompt (copy-marker (process-mark process) t))
-         (original-point (copy-marker (point) t))
-         (prompt-start (opencode--session-process-position))
-         start
-         end)
-    (unwind-protect
-        (progn
-          (let ((inhibit-read-only t))
-            (save-excursion
-              (goto-char prompt-start)
-              (setq start (point))
-              (insert string)
-              (setq end (point))))
-          (set-marker (process-mark process) end)
-          (let ((comint-last-input-start start)
-                (comint-last-input-end end)
-                (opencode--temp-files nil))
-            (opencode--send-input process string)
-            (opencode--maybe-insert-block-spacing)))
-      (set-marker (process-mark process) pending-prompt)
-      (goto-char original-point)
-      (set-marker pending-prompt nil)
-      (set-marker original-point nil))))
-
-(defun opencode--close-open-fence ()
-  "Close a code fence left open by output before the process mark.
-Otherwise Markdown fontifies following blocks and prompt input as code."
-  (let ((open (save-excursion
-                (save-restriction
-                  (narrow-to-region (point-min) (opencode--session-process-position))
-                  (let ((inhibit-field-text-motion t))
-                    (syntax-propertize (point-max))
-                    (goto-char (point-max))
-                    (when-let ((block (markdown-find-previous-block)))
-                      (goto-char (car block))
-                      (beginning-of-line)
-                      (when (looking-at "[[:blank:]]*\\([`~]\\{3,\\}\\)")
-                        (match-string-no-properties 1))))))))
-    (when open
-      (opencode--output
-       (concat (unless (eq ?\n (char-before (opencode--session-process-position))) "\n")
-               open "\n")))))
-
-(defun opencode--maybe-insert-block-spacing ()
-  "Ensure \n\n before block."
-  (opencode--close-open-fence)
-  (let ((pos (opencode--session-process-position)))
-    (opencode--output
-     (cond
-      ((not (eq ?\n (char-before pos))) "\n\n")
-      ((eq ?\n (char-before pos))
-       (if (eq ?\n (char-before (1- pos))) "" "\n"))
-      (t "")))))
-
-(defun opencode--output (string)
-  "Output STRING as comint output."
-  (let ((start (save-excursion
-                 (goto-char (opencode--session-process-position))
-                 (let ((inhibit-field-text-motion t))
-                   (line-beginning-position)))))
-    (comint-output-filter (get-buffer-process (current-buffer)) string)
-    (opencode--buttonize-file-references
-     start (opencode--session-process-position))))
-
-(defun opencode--align-output-table (beg end)
-  "Align the completed Markdown table between BEG and END.
-Use Markdown's table command in an isolated buffer, then apply only its
-text changes so session properties and markers survive on unchanged text."
-  (let ((source (current-buffer))
-        (text (buffer-substring-no-properties beg end))
-        (output-properties
-         (cl-loop for property in '(field read-only insert-in-front-hooks
-                                          inhibit-line-move-field-capture front-sticky)
-                  for value = (get-text-property beg property)
-                  when value append (list property value)))
+(defun opencode--insert-older-messages-button ()
+  "Insert a button that loads the older messages of the session."
+  (let ((start (opencode--session-process-position))
         (inhibit-read-only t))
-    (save-excursion
-      (with-temp-buffer
-        (delay-mode-hooks (gfm-mode))
-        (insert text)
-        (font-lock-ensure)
-        (goto-char (point-min))
-        (markdown-table-align)
-        ;; The command always adds a newline.  Do not introduce one if the
-        ;; final text part ended at the last cell instead.
-        (unless (string-suffix-p "\n" text)
-          (when (eq (char-before (point-max)) ?\n)
-            (delete-region (1- (point-max)) (point-max))))
-        (let ((aligned (current-buffer)))
-          (with-current-buffer source
-            (save-restriction
-              (narrow-to-region beg end)
-              (replace-buffer-contents aligned)
-              ;; Diff insertion preserves existing cells, but newly inserted
-              ;; padding also needs comint's output field and protection.
-              (when output-properties
-                (let ((pos (point-min)))
-                  (while (< pos (point-max))
-                    (let ((next (next-single-property-change pos 'field nil (point-max))))
-                      (unless (get-text-property pos 'field)
-                        (add-text-properties pos next output-properties))
-                      (setq pos next)))))
-              (opencode--buttonize-file-references (point-min) (point-max)))))))))
+    (opencode--output "Load older messages")
+    (make-text-button start (opencode--session-process-position)
+                      'action (lambda (_) (opencode-load-older-messages))
+                      'follow-link t
+                      'help-echo "Show the whole session"
+                      'mouse-face 'highlight)
+    (opencode--output "\n\n")))
 
-(defun opencode--align-finished-tables (&optional finished)
-  "Align tables whose end is confirmed by subsequent complete output lines.
-If FINISHED is non-nil, also align a table at the end of the text part.
-Retain one line of context for headers whose delimiter has yet to arrive."
-  (when opencode--table-scan-marker
-    (save-excursion
-      (save-restriction
-        ;; Pending comint input is not part of the assistant's Markdown.
-        (narrow-to-region (point-min) (opencode--session-process-position))
-        (let* ((inhibit-field-text-motion t)
-               (limit (copy-marker (opencode--session-process-position)))
-               (complete-end
-                (copy-marker
-                 (if finished
-                     limit
-                   (goto-char limit)
-                   (line-beginning-position))))
-               waiting)
-          (unwind-protect
-              (progn
-                (syntax-propertize limit)
-                (goto-char opencode--table-scan-marker)
-                (while (and (< (point) complete-end) (not waiting))
-                  (if (markdown-table-at-point-p)
-                      (let ((beg (markdown-table-begin))
-                            (end (markdown-table-end)))
-                        (if (and (<= end limit)
-                                 (or finished
-                                     (< (save-excursion
-                                          (goto-char end)
-                                          (if (bolp) (point)
-                                            (line-beginning-position 2)))
-                                        complete-end)))
-                            (let ((next (copy-marker end t)))
-                              (unwind-protect
-                                  (progn
-                                    (opencode--align-output-table beg end)
-                                    (goto-char next)
-                                    (set-marker opencode--table-scan-marker next))
-                                (set-marker next nil)))
-                          (set-marker opencode--table-scan-marker beg)
-                          (setq waiting t)))
-                    (set-marker opencode--table-scan-marker (point))
-                    (forward-line 1)))
-                (when finished
-                  (set-marker opencode--table-scan-marker nil)
-                  (setq opencode--table-scan-marker nil)))
-            (set-marker limit nil)
-            (set-marker complete-end nil)))))))
+(defun opencode-load-older-messages ()
+  "Redisplay the session with all its messages, also those of older turns."
+  (interactive nil opencode-session-mode)
+  (unless opencode-session-id
+    (user-error "Not in an OpenCode session"))
+  (setq opencode--show-older-messages t)
+  (opencode--reload-session))
 
-(defun opencode-insert-logo ()
-  "Insert the opencode logo."
-  (let ((logo-left '("                   " "█▀▀█ █▀▀█ █▀▀█ █▀▀▄"
-                     "█░░█ █░░█ █▀▀▀ █░░█" "▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀  ▀"))
-        (logo-right '("             ▄     " "█▀▀▀ █▀▀█ █▀▀█ █▀▀█"
-                      "█░░░ █░░█ █░░█ █▀▀▀" "▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀")))
-    (cl-loop for left in logo-left
-             for right in logo-right
-             do (opencode--output (propertize left 'face 'shadow))
-             (opencode--output " ")
-             (opencode--output (propertize right 'face 'bold))
-             (opencode--output "\n"))
-    (opencode--output "\n")))
-
-(defun opencode--show-prompt ()
-  "Highlight the prompt after displaying output."
-  (opencode--close-open-fence)
-  (let ((start (opencode--session-process-position)))
-    (opencode--output "> ")
-    (let ((ov (make-overlay start (opencode--session-process-position))))
-      ;; Override markdown-mode's blockquote `display'.  Not `invisible':
-      ;; line motion skips the then-empty prompt line, so `j' at the end
-      ;; of the buffer moves up a line.
-      (overlay-put ov 'display "")))
-  (opencode--add-margin (car comint-last-prompt)
-                        (cdr comint-last-prompt)
-                        'opencode-request-margin-highlight))
-
-(defun opencode-session--stream-delta (session-id kind key delta)
-  "Stream DELTA text of KIND (\\='text or \\='reasoning) for block KEY.
-SESSION-ID identifies the owning session buffer.  KEY uniquely identifies the
-streaming block, normally (ASSISTANT-MESSAGE-ID . ORDINAL)."
-  (opencode--with-session-buffer session-id
-    (let ((new-block-p (not (equal key (cdr opencode-session--last-block)))))
-      ;; don't display margins on extra whitespace
-      (when (and delta new-block-p)
-        (setq delta (string-trim-left delta)))
-      ;; text and reasoning blocks start once they have visible content, so
-      ;; leading whitespace deltas stay trimmed with no block opened yet
-      (when (and new-block-p delta (not (string-empty-p delta)))
-        (opencode--align-finished-tables t)
-        (when (and (eq kind 'text) (not (eq (car opencode-session--last-block) 'text)))
-          (setf opencode-last-response-start (opencode--session-process-position)))
-        (when opencode-session--last-block
-          (opencode--maybe-insert-block-spacing))
-        (when (eq kind 'text)
-          (setq opencode--table-scan-marker (copy-marker (opencode--session-process-position))))
-        (setq opencode-session--last-block (cons kind key)))
-      (when (and delta (not (string-empty-p delta)))
-        (if (eq kind 'reasoning)
-            (opencode--insert-reasoning-block delta)
-          (opencode--output delta)))
-      (when (and (eq kind 'text) delta (string-search "\n" delta))
-        (opencode--align-finished-tables nil)))))
-
-(defun opencode-session--stream-ended (session-id kind key text)
-  "Finish the streaming block KEY of KIND for SESSION-ID.
-TEXT is the block's final full text, used as a fallback when no delta events
-arrived for it (non-streaming providers)."
-  (opencode--with-session-buffer session-id
-    (unless (equal key (cdr opencode-session--last-block))
-      (when (and text (not (string-empty-p text)))
-        (opencode-session--stream-delta session-id kind key text)))
-    (when (eq kind 'text)
-      (opencode--align-finished-tables t))))
-
-(defun opencode-session--tool-called (session-id call-id input)
-  "Render the CALL-ID tool call with its final INPUT once known.
-SESSION-ID identifies the owning session buffer.  The tool's name was
-recorded earlier from the matching tool.input.started event."
-  (opencode--with-session-buffer session-id
-    (let ((name (car (gethash call-id opencode--tool-call-info))))
-      (puthash call-id (cons name input) opencode--tool-call-info)
-      (when (and name
-                 ;; skip the question tool, handled by form.created
-                 (not (string= name "question"))
-                 (not (gethash call-id opencode--tool-calls-displayed)))
-        (puthash call-id t opencode--tool-calls-displayed)
-        (opencode--insert-tool-block name input)))))
-
-(defun opencode-session--maybe-track-edited-file (name input metadata)
-  "Record files touched by a completed write/edit/apply_patch NAME tool call.
-INPUT is the tool call's input alist; METADATA is its success metadata.
-Runs `opencode-file-edited-functions' once per edited file."
-  (dolist (file-ranges
-           (pcase name
-             ("write"
-              (when-let ((path (alist-get 'path input)))
-                (list (cons path nil))))
-             ((or "edit" "apply_patch")
-              (let-alist metadata
-                (unless .files
-                  (error "Missing files metadata for %s tool" name))
-                (mapcan (lambda (file-entry)
-                          (opencode-diff->source-line-ranges (alist-get 'patch file-entry)))
-                        .files)))))
-    (when-let ((file (opencode--resolve-file-reference (car file-ranges))))
-      (cl-pushnew file opencode--files-edited-this-turn :test #'equal)
-      (run-hook-with-args 'opencode-file-edited-functions file (cdr file-ranges)))))
-
-(defun opencode-session--tool-finished (session-id call-id content metadata &optional error)
-  "Handle completion of tool call CALL-ID with CONTENT, METADATA, and ERROR.
-ERROR is non-nil only when the call failed."
-  (opencode--with-session-buffer session-id
-    (let* ((entry (gethash call-id opencode--tool-call-info))
-           (name (car entry))
-           (input (cdr entry)))
-      (when name
-        (unless error
-          (opencode-session--maybe-track-edited-file name input metadata))
-        (opencode--maybe-insert-tool-output
-         name `((status . "completed") (input . ,input) (content . ,content))))
-      (remhash call-id opencode--tool-call-info))))
-
-(defun opencode-session--handle-event (type data)
-  "Handle streaming session event TYPE with DATA.
-TYPE is the event's dotted symbol (e.g. \\='session.text.delta); DATA is its
-alist payload.  Handles everything not already intercepted by opencode.el's
-dispatch: streaming text/reasoning/tool rendering, usage updates, and
-files-edited tracking."
-  (let-alist data
-    (pcase type
-      ('session.text.delta
-       (opencode-session--stream-delta .sessionID 'text (cons .assistantMessageID .ordinal) .delta))
-      ('session.reasoning.delta
-       (opencode-session--stream-delta .sessionID 'reasoning (cons .assistantMessageID .ordinal) .delta))
-      ('session.text.ended
-       (opencode-session--stream-ended .sessionID 'text (cons .assistantMessageID .ordinal) .text))
-      ('session.reasoning.ended
-       (opencode-session--stream-ended .sessionID 'reasoning (cons .assistantMessageID .ordinal) .text))
-      ('session.tool.input.started
-       (opencode--with-session-buffer .sessionID
-         (puthash .id (cons .name nil) opencode--tool-call-info)))
-      ('session.tool.called
-       (opencode-session--tool-called .sessionID .id .input))
-      ('session.tool.success
-       (opencode-session--tool-finished .sessionID .id .content .metadata))
-      ('session.tool.failed
-       (opencode-session--tool-finished .sessionID .id .content .metadata .error))
-      ('session.step.ended
-       (opencode--with-session-buffer .sessionID
-         (when (equal .finish "stop")
-           (opencode--maybe-insert-block-spacing))))
-      ('session.usage.updated
-       (opencode--with-session-buffer .sessionID
-         (setq opencode-session-tokens
-               (+ .tokens.input .tokens.output .tokens.reasoning
-                  .tokens.cache.read .tokens.cache.write))
-         (force-mode-line-update)))
-      ('session.compaction.started
-       (opencode--with-session-buffer .sessionID
-         (opencode--maybe-insert-block-spacing)
-         (opencode--output (propertize "⟳ Compacting conversation…" 'face 'shadow))
-         (opencode--output "\n\n")))
-      ('session.compaction.failed
-       (opencode--with-session-buffer .sessionID
-         (opencode--maybe-insert-block-spacing)
-         (opencode--output
-          (propertize (format "Compaction failed: %s" (or .error.message "unknown error"))
-                      'face 'error))
-         (opencode--output "\n\n")))
-      (_ nil))))
-
-(defface opencode-request-margin-highlight
-  '((t :inherit outline-1 :height reset))
-  "OpenCode margin face to apply to user requests."
-  :group 'opencode-faces)
-
-(defface opencode-reasoning-margin-highlight
-  '((t :inherit outline-2 :height reset))
-  "OpenCode margin face to apply to reasoning blocks."
-  :group 'opencode-faces)
-
-(defface opencode-tool-margin-highlight
-  '((t :inherit outline-5 :height reset))
-  "OpenCode margin face to apply to tool call blocks."
-  :group 'opencode-faces)
-
-(defun opencode--add-margin (start end face)
-  "Display margin from START (inclusive) to END (exclusive) with FACE."
-  ;; a reversed range would highlight the lines before START
-  (when (> end start)
-    (let ((ov (make-overlay start (1- end)))
-          (margin (propertize ">" 'display
-                              `((margin left-margin)
-                                ,(propertize "▎" 'face face)))))
-      (overlay-put ov 'line-prefix margin)
-      (overlay-put ov 'wrap-prefix margin))))
-
-(defun opencode--replay-user-request (message)
-  "Replay a user request MESSAGE."
-  (opencode--show-prompt)
-  (let-alist message
-    (when .text (insert .text)))
-  (insert "\n")
-  (let ((comint-input-sender #'opencode--highlight-input))
-    (comint-send-input)))
-
-(defun opencode-session--sync-agent-from-message (message)
-  "Set the buffer's active agent/model from assistant MESSAGE, when known.
-Also marks that agent/model as already synced with the server, so the next
-send does not needlessly re-select them."
-  (let-alist message
-    (when-let ((agent (seq-find (lambda (agent)
-                                  (equal (alist-get 'id agent) .agent))
-                                opencode-session-agents)))
-      (setq opencode-session-agent agent)
-      (setf (alist-get 'model opencode-session-agent) .model)
-      (setq opencode-session--synced-agent .agent
-            opencode-session--synced-model .model))))
-
-(defun opencode--insert-block-with-margin (text face)
-  "Insert TEXT with FACE margin highlight."
-  (unless (string-empty-p text)
-    (let ((beginning (opencode--session-process-position)))
-      (opencode--output text)
-      (opencode--add-margin beginning (save-excursion
-                                        (goto-char (opencode--session-process-position))
-                                        (skip-chars-backward "\r\n[:blank:]")
-                                        ;; Markdown hides closing fences, so
-                                        ;; their otherwise visible margin would
-                                        ;; appear as an extra highlighted line.
-                                        (let ((inhibit-field-text-motion t))
-                                          (beginning-of-line))
-                                        (unless (looking-at-p "[`~]\\{3,\\}[[:blank:]]*$")
-                                          (goto-char (opencode--session-process-position))
-                                          (skip-chars-backward "\r\n[:blank:]"))
-                                        (point))
-                            face))))
-
-(defun opencode--insert-reasoning-block (text)
-  "Insert TEXT as reasoning block."
-  (opencode--insert-block-with-margin text 'opencode-reasoning-margin-highlight))
-
-(defun opencode--session-process-position ()
-  "Return position of process marker."
-  (marker-position
-   (process-mark
-    (get-buffer-process
-     (current-buffer)))))
-
-(defun opencode--refine-diff-hunks (start)
-  "Refine and hide diff hunk headers from START to the process marker."
-  (let ((inhibit-read-only t)
-        (inhibit-field-text-motion t))
-    (save-excursion
-      (save-restriction
-        (narrow-to-region start (opencode--session-process-position))
-        (goto-char (point-min))
-        (while (re-search-forward diff-hunk-header-re nil t)
-          (let* ((beg (match-beginning 0))
-                 (header-end (line-beginning-position 2))
-                 (end (progn
-                        (goto-char beg)
-                        ;; apply_patch headers have synthetic line counts.
-                        (diff-end-of-hunk nil t)
-                        (point))))
-            (when diff-refine
-              ;; SKIP-IF-LARGE arg only exists since Emacs 31.
-              (apply #'diff--refine-hunk beg end
-                     (and (> (cdr (func-arity 'diff--refine-hunk)) 2) '(t))))
-            ;; Font-lock can clear invisible text properties on refontification.
-            (let ((overlay (make-overlay beg header-end)))
-              (overlay-put overlay 'invisible t)
-              (overlay-put overlay 'evaporate t))
-            (goto-char (max header-end end))))))))
-
-(defun opencode--insert-tool-block (tool input)
-  "Insert TOOL call with INPUT as margin-highlighted block."
-  (opencode--close-open-fence)
-  (let ((start (opencode--session-process-position)))
-    (opencode--insert-block-with-margin
-     (opencode--format-tool-call tool input)
-     'opencode-tool-margin-highlight)
-    (opencode--maybe-insert-block-spacing)
-    (when (member tool '("edit" "apply_patch"))
-      (opencode--refine-diff-hunks start))))
-
-(defun opencode--maybe-insert-tool-output (name state)
-  "Maybe insert tool output for a completed NAME tool call with STATE.
-STATE is a Session.Message.ToolState.* alist (status, input, content, ...)."
-  (let-alist state
-    (when (and (string= .status "completed")
-               (or opencode-show-tool-output
-                   ;; show output for user run shell commands
-                   (and (string= name "shell")
-                        (not .input.description)))
-               .content)
-      (let ((output (opencode--tool-content-text .content)))
-        (unless (string-empty-p output)
-          (opencode--output (opencode--fenced-block output "text"))
-          (opencode--output "\n"))))))
-
-(defun opencode-open-session-same-window (session)
-  "Open SESSION using the current window."
-  (opencode-open-session session :pop-to-buffer nil))
-
-(defun opencode--replay-assistant-message (message)
-  "Replay assistant MESSAGE's content blocks."
-  (let-alist message
-    (setq opencode-session-tokens
-          (+ (or .tokens.input 0) (or .tokens.output 0) (or .tokens.reasoning 0)
-             (or .tokens.cache.read 0) (or .tokens.cache.write 0)))
-    (let (last-type)
-      (dolist (item .content)
-        (let-alist item
-          (pcase .type
-            ("tool"
-             (unless (string= .name "question")
-               (opencode--insert-tool-block .name .state.input)
-               (opencode--maybe-insert-tool-output .name .state))
-             (setq last-type "tool"))
-            ("text"
-             (let ((text (string-trim (or .text ""))))
-               (unless (string-empty-p text)
-                 (unless (equal last-type "text")
-                   (setf opencode-last-response-start
-                         (opencode--session-process-position)))
-                 (setq opencode--table-scan-marker
-                       (copy-marker (opencode--session-process-position)))
-                 (opencode--output text)
-                 (opencode--align-finished-tables t)
-                 (opencode--close-open-fence)
-                 (opencode--output "\n\n")
-                 (setq last-type "text"))))
-            ("reasoning"
-             (let ((text (string-trim (or .text ""))))
-               (unless (string-empty-p text)
-                 (opencode--insert-reasoning-block text)
-                 (opencode--close-open-fence)
-                 (opencode--output "\n\n")
-                 (setq last-type "reasoning"))))))))))
-
-(defun opencode--replay-session-messages (messages)
-  "Display past session MESSAGES, oldest first."
-  (let ((inhibit-redisplay t)
-        (comint-output-filter-functions
-         (remove #'comint-postoutput-scroll-to-bottom
-                 comint-output-filter-functions))
-        last-assistant)
-    (dolist (message messages)
-      (pcase (alist-get 'type message)
-        ("user" (opencode--replay-user-request message))
-        ("assistant"
-         (opencode--replay-assistant-message message)
-         (setq last-assistant message))
-        (_ nil)))
-    (when last-assistant
-      (opencode-session--sync-agent-from-message last-assistant))))
-
-(cl-defun opencode-open-session (session &key (pop-to-buffer t) callback)
-  "Open comint based shell for SESSION.
-POP-TO-BUFFER controls whether to pop to or switch to the session buffer.
-Returns the buffer.
-If CALLBACK is given, it is called with the session once initialized."
+(defun opencode--load-session (session &optional callback)
+  "Display SESSION in the current buffer and go to a prompt, unless it's busy.
+If CALLBACK is given, it will be called with SESSION afterwards.
+Only its last `opencode-session-initial-turns' are displayed, unless the
+buffer shows older messages, see `opencode-load-older-messages'."
   (let-alist session
-    (let ((old-buffer (gethash .id opencode-session-buffers)))
-      (if (buffer-live-p old-buffer)
-          (if pop-to-buffer
-              (pop-to-buffer old-buffer)
-            (switch-to-buffer old-buffer))
-        (let ((buffer (generate-new-buffer (format "*OpenCode: %s*" (or .title "New session"))))
-              (agent (copy-tree opencode-session-agent))
-              (agents (copy-tree opencode-session-agents)))
-          (with-current-buffer buffer
-            (opencode-session-mode)
-            (setq opencode-session-id .id
-                  opencode-last-session-buffer buffer
-                  default-directory (file-name-as-directory .location.directory)
-                  opencode--tool-calls-displayed (make-hash-table :test 'equal)
-                  opencode--tool-call-info (make-hash-table :test 'equal)
-                  opencode-session-agents (mapcar (lambda (agent)
-                                                    (unless (or (not (opencode--json-falsy (alist-get 'model agent)))
-                                                                ;; savehist may hold a V1 ref
-                                                                (not (alist-get 'id opencode-last-model)))
-                                                      (setf (alist-get 'model agent)
-                                                            opencode-last-model))
-                                                    agent)
-                                                  (or agents
-                                                      (copy-tree opencode-agents)))
-                  opencode-session-agent (or agent (car opencode-session-agents))
-                  mode-line-process '(:eval (opencode--session-status-indicator)))
-            (hack-dir-local-variables-non-file-buffer)
-            (puthash .id buffer opencode-session-buffers)
-            (let ((proc (start-process "dummy" buffer nil)))
-              (set-process-query-on-exit-flag proc nil)
-              (add-hook 'kill-buffer-hook #'opencode--session-cleanup nil t)
-              (opencode-insert-logo)
-              (opencode-api-session-messages (.id)
-                  messages
-                (opencode--replay-session-messages (reverse messages))
-                (opencode-api-sessions-active
-                  busy-sessions
-                  (if (assoc-string .id busy-sessions)
-                      (opencode-session--set-status .id "busy")
-                    (opencode--show-prompt))
-                  (when callback
-                    (funcall callback session)))))
-            (if pop-to-buffer
-                (pop-to-buffer buffer)
-              (switch-to-buffer buffer))))))))
+    (opencode--fetch-session-messages
+     .id .revert.messageID
+     (lambda (messages earlier)
+       (opencode--reset-turns)
+       (setq opencode--replayed-unfinished-messages nil
+             opencode--older-messages-hidden (and earlier t)
+             opencode-session-todos nil
+             opencode-session-cost (or .cost 0)
+             opencode--server-model .model
+             opencode--server-agent
+             (or .agent
+                 ;; sessions migrated from v1 only have it on their messages
+                 (alist-get 'agent
+                            (seq-find (lambda (message)
+                                        (equal "assistant" (alist-get 'type message)))
+                                      (reverse (append earlier messages))))
+                 ;; a session with no agent yet uses the default, listed first
+                 (alist-get 'id (opencode--default-agent))))
+       (when earlier
+         (opencode--insert-older-messages-button))
+       (opencode--replay-session-messages messages .revert.messageID earlier)
+       ;; A new session starts on the default agent, with the models chosen
+       ;; for each agent where it was opened from.
+       (when (or messages earlier)
+         (opencode--adopt-selection opencode--server-agent .model))
+       (opencode-api-sessions-active
+         active
+         (if (assq (intern .id) active)
+             (setq opencode-session-status "busy")
+           (setq opencode-session-status "idle")
+           ;; like one from before idle markers, or that failed to record one
+           (opencode--end-turn)
+           (opencode--show-prompt))
+         (force-mode-line-update)
+         (run-hook-with-args 'opencode-session-loaded-functions .id)
+         (when callback
+           (funcall callback session)))))))
 
-(defun opencode--current-message-number ()
-  "Return the 0-indexed message number at point.
-Counts prompts from the beginning of the buffer to the current position.
-Returns nil if point is before the first prompt."
+(defun opencode--inherited-agents ()
+  "Return the server's agents, for a session opened from the current buffer.
+Each has the model selected for it in the current buffer when that's a
+session on the same server, else its own or `opencode-last-model'."
+  (let ((local (and (eq opencode-buffer-connection (opencode-current-connection))
+                    ;; the current agent's entry is only updated when cycling away
+                    (cons opencode-session-agent opencode-session-agents))))
+    (mapcar (lambda (agent)
+              (let ((agent (copy-tree agent))
+                    (selected (cl-find (alist-get 'id agent) local
+                                       :key (lambda (a) (alist-get 'id a))
+                                       :test #'equal)))
+                (setf (alist-get 'model agent)
+                      (copy-alist (or (alist-get 'model selected)
+                                      (alist-get 'model agent)
+                                      opencode-last-model)))
+                agent))
+            (opencode--agents))))
+
+(defun opencode--session-project-root (session)
+  "Return the root directory of SESSION's project, as a file name on its host.
+It's the session's directory without its subpath in the project, or the
+directory itself when it's outside the project, such as a worktree."
+  (let-alist session
+    (let ((directory (directory-file-name .location.directory)))
+      (opencode--from-server-path
+       (file-name-as-directory
+        (if (and .subpath
+                 (not (member .subpath '("" ".")))
+                 (not (string-prefix-p ".." .subpath))
+                 (string-suffix-p (concat "/" .subpath) directory))
+            (string-remove-suffix (concat "/" .subpath) directory)
+          directory))))))
+
+(defun opencode--trust-worktree (directory)
+  "Trust the git worktree of DIRECTORY if its main worktree is trusted.
+When the root of the repository's main worktree is in
+`safe-local-variable-directories', add the root of DIRECTORY's
+worktree to it, for this Emacs session only."
+  (let ((default-directory directory))
+    (when-let* ((root (magit-toplevel))
+                (main (car (car (magit-list-worktrees))))
+                (trusted-p (lambda (dir)
+                             (seq-some (lambda (safe) (file-equal-p safe dir))
+                                       safe-local-variable-directories))))
+      (when (and (not (file-equal-p root main))
+                 (funcall trusted-p main)
+                 (not (funcall trusted-p root)))
+        (push (file-name-as-directory root) safe-local-variable-directories)))))
+
+(defun opencode--session-moved (moved)
+  "Move the current session buffer to the location of MOVED.
+MOVED is the data of a session.moved event, with the session's new
+location, project and subpath.  Return non-nil if its directory changed,
+as the event is sent to both its old and new locations.  Its
+directory-local variables and tags table are kept."
+  (let* ((server-directory (map-nested-elt moved '(location directory)))
+         (directory (file-name-as-directory
+                     (opencode--from-server-path server-directory))))
+    (unless (equal directory default-directory)
+      (setq default-directory directory
+            opencode--project-root (opencode--session-project-root moved))
+      (opencode--trust-worktree directory)
+      (opencode--download-slash-commands directory)
+      (opencode--download-skills directory)
+      ;; when it's moved while idle, like from another client
+      (let ((prompt (opencode--prompt-showing-p)))
+        (when prompt
+          (opencode--retract-prompt))
+        (opencode--insert-location-switched server-directory)
+        (when prompt
+          (opencode--show-prompt)))
+      t)))
+
+(defun opencode--use-project-tags ()
+  "Complete from the TAGS file at the session's project root, if any.
+Set `tags-table-list' locally too, so etags doesn't ask whether to add
+it to, or replace, the global tags tables.  Leave the global tables in
+use when the project has no TAGS file, a directory-local
+`tags-file-name' already chose one, or `etags-regen-mode' manages them."
+  (unless (or (local-variable-p 'tags-file-name)
+              (bound-and-true-p etags-regen-mode))
+    (let ((tags (expand-file-name "TAGS" opencode--project-root)))
+      (when (file-exists-p tags)
+        (setq-local tags-file-name tags
+                    tags-table-list (list tags))))))
+
+(defun opencode--relocation-target (session projects)
+  "Return the directory to move SESSION to, as its directory no longer exists.
+It's the same subdirectory of the main directory of its project, among
+PROJECTS, if that exists, otherwise the project's top-level directory,
+or nil if that doesn't exist either."
+  (let-alist session
+    (let* ((project (cl-find .projectID projects
+                             :key (lambda (p) (alist-get 'id p)) :test #'equal))
+           (root (and project (alist-get 'canonical project)
+                      (file-name-as-directory
+                       (opencode--from-server-path (alist-get 'canonical project)))))
+           (subdirectory (and root .subpath
+                              (not (member .subpath '("" ".")))
+                              (not (string-prefix-p ".." .subpath))
+                              (file-name-as-directory
+                               (expand-file-name .subpath root)))))
+      (cond ((and subdirectory (file-directory-p subdirectory))
+             subdirectory)
+            ((and root (file-directory-p root)) root)))))
+
+(defun opencode--offer-relocation (session-id then)
+  "Offer to move SESSION-ID, whose directory no longer exists, back to its project.
+Such as a session in a worktree that's since been deleted.  It goes to
+`opencode--relocation-target'.  Once moved, THEN is called with the moved
+session, in the buffer current now."
+  ;; Requests from the missing directory fail to find its location
+  (let ((default-directory (expand-file-name "~/")))
+    (opencode-api-session (session-id)
+        session
+      (let ((default-directory (expand-file-name "~/")))
+        (opencode-api-projects projects
+          (let-alist session
+            (let ((missing (opencode--from-server-path .location.directory))
+                  (target (opencode--relocation-target session projects)))
+              (unless target
+                (user-error "This session's directory %s no longer exists, nor does its project's"
+                            (abbreviate-file-name missing)))
+              (unless (y-or-n-p (format "This session's directory %s no longer exists, move it to %s? "
+                                        (abbreviate-file-name missing)
+                                        (abbreviate-file-name target)))
+                (user-error "Session not moved, its directory %s no longer exists"
+                            (abbreviate-file-name missing)))
+              (let ((default-directory target))
+                (opencode-api-move-session (session-id)
+                    `((directory . ,(directory-file-name (opencode--to-server-path target))))
+                    _result
+                  (let ((default-directory target))
+                    (opencode-api-session (session-id)
+                        moved
+                      (funcall then moved))))))))))))
+
+(defun opencode--relocate-session-buffer (then)
+  "Offer to move the current buffer's session, if its directory no longer exists.
+Return non-nil if it's offered.  Once moved, the buffer follows it, and THEN
+is called with no arguments in it, if given."
+  (unless (file-directory-p default-directory)
+    (opencode--offer-relocation
+     opencode-session-id
+     (lambda (moved)
+       (opencode--session-moved moved)
+       (when then
+         (funcall then))))
+    t))
+
+(defun opencode-send-input ()
+  "Send input like `comint-send-input', unless it is empty.
+The input is the current input, or with point before it, the old input
+`comint-get-old-input' copies, like `comint-send-input' sends.
+If the session's directory no longer exists, it offers to move the session
+back to its project first, and sends once moved."
+  (interactive nil opencode-session-mode)
+  (let* ((pmark (process-mark (get-buffer-process (current-buffer))))
+         (pending (>= (point) pmark))
+         (input (if pending
+                    (buffer-substring-no-properties pmark (point-max))
+                  (funcall comint-get-old-input))))
+    (unless (or (string-empty-p input)
+                (opencode--relocate-session-buffer #'opencode-send-input))
+      (when (and pending (opencode--steering-p input))
+        (opencode--with-pending-input-aside
+          (opencode--show-prompt)))
+      (comint-send-input))))
+
+(defun opencode-queue-input ()
+  "Send input like `opencode-send-input', but queued while a turn runs.
+Input sent while a turn runs steers it, the model sees it after its next
+step.  Queued input waits until the turn finishes, then starts the next.
+It's shown pending until then.  Slash and shell commands aren't queued."
+  (interactive nil opencode-session-mode)
+  (let ((opencode--input-delivery 'queue))
+    (opencode-send-input)))
+
+(cl-defun opencode-open-session (session &key callback)
+  "Open comint based shell for SESSION.
+SESSION is on the current connection's server, or on that of its
+`opencode-connection' if it has one.  If CALLBACK is given, it will be called
+with the session after it is initialized.  If SESSION's directory no longer
+exists, offer to move it back to its project's directory, see
+`opencode--offer-relocation'.  It's opened once moved, or if already open, its
+buffer follows it."
+  (opencode--with-connection-of session
+    (let-alist session
+      (let* ((connection (opencode--conn))
+             (old-buffer (opencode--session-buffer .id)))
+        (cond
+         (old-buffer
+          (prog1 (opencode--switch-to-buffer old-buffer)
+            (with-current-buffer old-buffer
+              (opencode--relocate-session-buffer nil))))
+         ((not (file-directory-p (opencode--from-server-path .location.directory)))
+          (opencode--offer-relocation
+           .id (lambda (moved) (opencode-open-session moved :callback callback)))
+          nil)
+         (t
+          (let ((buffer (generate-new-buffer
+                         (format "*OpenCode: %s*" (opencode--session-title session))))
+                (agents (opencode--inherited-agents)))
+            (with-current-buffer buffer
+              (opencode-session-mode)
+              (setq opencode-buffer-connection connection
+                    opencode-session-id .id
+                    opencode-last-session-buffer buffer
+                    default-directory (file-name-as-directory
+                                       (opencode--from-server-path .location.directory))
+                    opencode--project-root (opencode--session-project-root session)
+                    opencode-session-agent (opencode--default-agent agents)
+                    opencode-session-agents agents
+                    opencode-session-title (opencode--session-title session))
+              ;; Not over Tramp, as it's slow and can be run from a process filter
+              (unless (file-remote-p default-directory)
+                (hack-dir-local-variables-non-file-buffer)
+                (opencode--use-project-tags))
+              (opencode--download-slash-commands default-directory)
+              (opencode--download-skills default-directory)
+              (puthash .id buffer (opencode-connection-session-buffers connection))
+              (let ((proc (start-process "dummy" buffer nil)))
+                (set-process-query-on-exit-flag proc nil)
+                (add-hook 'kill-buffer-hook #'opencode--session-cleanup nil t)
+                (opencode-insert-logo)
+                (opencode--load-session session callback))
+              (opencode--switch-to-buffer buffer)))))))))
+
+(defun opencode--reload-session ()
+  "Redisplay the current session from the server, keeping any typed input.
+It keeps its properties, which hold the parts of its labels."
+  (let ((input (buffer-substring (opencode--session-process-position)
+                                 (point-max))))
+    (let ((inhibit-read-only t))
+      (remove-overlays)
+      (erase-buffer))
+    (setq opencode--current-block nil)
+    (opencode--forget-queued-inputs)
+    (opencode-insert-logo)
+    (opencode-api-session (opencode-session-id)
+        session
+      (opencode--load-session
+       session
+       (lambda (_session)
+         (when (equal opencode-session-status "idle")
+           (goto-char (point-max))
+           (insert input)))))))
+
+(defun opencode--goto-prompt-input ()
+  "Move point to the input start of the prompt at or before point."
+  (if (get-char-property (point) 'field)
+      (comint-previous-prompt 1)
+    (goto-char (field-beginning))))
+
+(defun opencode--prompt-start ()
+  "Return the start of the line of the prompt before point."
   (save-excursion
-    (end-of-line)
-    (comint-previous-prompt 1)
-    (let ((target-point (point)))
-      (goto-char (point-min))
-      (cl-loop do (comint-next-prompt 1)
-               while (< (point) target-point)
-               count t))))
+    (opencode--goto-prompt-input)
+    (let ((inhibit-field-text-motion t))
+      (line-beginning-position))))
 
-(defmacro opencode--current-message-id (result &rest body)
-  "Run BODY with RESULT as the message id of the user message at point."
-  (declare (indent defun))
-  `(opencode--current-message-exchange (,result _assistant-id)
-     ,@body))
+(defun opencode--prompt-input ()
+  "Return the input of the prompt before point, keeping its labels."
+  (save-excursion
+    (opencode--goto-prompt-input)
+    ;; replayed input ends with a newline
+    (string-trim-right (opencode--input-string (point) (field-end)) "\n+")))
 
-(defmacro opencode--current-message-exchange (bindings &rest body)
-  "Run BODY with BINDINGS (user-id assistant-id)
-bound to the exchange ids at point."
-  (declare (indent defun))
-  (let ((user-id (car bindings))
-        (assistant-id (cadr bindings)))
-    `(when-let (message-number (opencode--current-message-number))
-       (opencode-api-session-messages (opencode-session-id)
-           messages
-         (let* ((messages (reverse messages))
-                (user-message-index
-                 (cl-loop for message in messages
-                          for index from 0
-                          when (equal "user" (alist-get 'type message))
-                          count t into count
-                          when (= (1- count) message-number)
-                          return index))
-                (user-message (and user-message-index
-                                   (nth user-message-index messages)))
-                (assistant-message (and user-message-index
-                                        (let ((next-message (nth (1+ user-message-index)
-                                                                 messages)))
-                                          (when (equal "assistant"
-                                                       (alist-get 'type next-message))
-                                            next-message))))
-                (,user-id (alist-get 'id user-message))
-                (,assistant-id (alist-get 'id assistant-message)))
-           ,@body)))))
+(defun opencode--imenu-create-index ()
+  "Return an imenu index of the sent user messages in the session buffer.
+Comint leaves sent input without a `field', unlike output, and older
+Emacs gives it the field `input'.  Input at the prompt isn't sent yet."
+  (let ((end (opencode--session-process-position))
+        (pos (point-min))
+        (n 0)
+        index)
+    (while (< pos end)
+      (let ((next (min end (next-single-char-property-change pos 'field))))
+        (when (memq (get-char-property pos 'field) '(nil input))
+          (let* ((text (car (opencode--input-text-and-parts pos next)))
+                 (line (seq-find (lambda (l) (not (string-blank-p l)))
+                                 (split-string text "\n"))))
+            (when line
+              (push (cons (format "%d: %s" (cl-incf n)
+                                  (truncate-string-to-width
+                                   (string-clean-whitespace line) 60 nil nil "…"))
+                          (if imenu-use-markers (copy-marker pos) pos))
+                    index))))
+        (setq pos next)))
+    (nreverse index)))
+
+(defun opencode--truncate-to-prompt (start text)
+  "Delete from START to the end of the buffer, then prompt with TEXT as input.
+The turns displayed there are forgotten."
+  (opencode--forget-turns-from start)
+  (let ((inhibit-read-only t))
+    (remove-overlays start (point-max))
+    (delete-region start (point-max)))
+  (set-marker (process-mark (get-buffer-process (current-buffer))) start)
+  (setq opencode--current-block nil)
+  (opencode--show-prompt)
+  (goto-char (point-max))
+  (insert text))
+
+(defun opencode--user-message-id-at-point ()
+  "Return the id of the user message of the prompt at or before point.
+Its sent input is marked with it, once the server created the message.
+Signal a `user-error' if there's none, as before the first prompt or at
+the input not sent yet, or if it's a shell command.  Input not sent yet
+may still have the id of a message it was copied from, as after a revert."
+  (pcase-let ((`(,sent . ,id)
+               (save-excursion
+                 (opencode--goto-prompt-input)
+                 (let ((sent (and (< (point) (opencode--session-process-position))
+                                  (memq (get-char-property (point) 'field)
+                                        '(nil input)))))
+                   (cons sent
+                         (and sent
+                              (get-text-property (point) 'opencode-user-message)))))))
+    (cond ((eq id 'shell) (user-error "Can't do that to a shell command"))
+          (id)
+          (sent (user-error "No user message at point (not yet sent)"))
+          ((and opencode--older-messages-hidden
+                (or (not opencode--turns)
+                    (< (point) (opencode--turn-start (car (last opencode--turns))))))
+           (user-error "No user message at point, load older messages first"))
+          (t (user-error "No user message at point")))))
 
 (defun opencode-rename-session (&optional session)
   "Rename SESSION. If in a session buffer, rename that session."
@@ -1357,38 +1394,69 @@ bound to the exchange ids at point."
         `((title . ,title))
         _res)))
 
-(defun opencode-session--display-error (session-id message)
-  "Display error MESSAGE in SESSION-ID and then new prompt."
-  (opencode--with-session-buffer session-id
-    (opencode--output (propertize message 'face 'error))
-    (opencode--output "\n\n")
-    (opencode--show-prompt)))
+(defun opencode--set-session-archived (session archived)
+  "Archive SESSION and its subagents if ARCHIVED is non-nil, else unarchive them.
+If SESSION is nil use the current session buffer's session."
+  (let ((id (or (alist-get 'id session)
+                opencode-session-id
+                (user-error "No session"))))
+    (opencode-api-archive-session (id)
+        `((archived . ,(if archived t :json-false)))
+        _res)
+    (opencode-api-session-children (id)
+        children
+      (dolist (child children)
+        (opencode--set-session-archived child archived)))))
 
-(defun opencode-abort-session ()
-  "Abort a busy session and go back to prompt."
+(defun opencode-archive-session (&optional session)
+  "Archive SESSION.  If in a session buffer, archive that session."
   (interactive)
-  (setq opencode--skip-files-finished-editing-hook-on-next-idle t)
-  (opencode-api-interrupt-session (opencode-session-id)
-      success-p
-    (unless success-p
-      (setq opencode--skip-files-finished-editing-hook-on-next-idle nil)
-      (message "Failed to abort session."))))
+  (opencode--set-session-archived session t))
 
-(defun opencode-session-control-toggle-verbose ()
-  "Toggle verbose mode in session control buffer."
+(defun opencode-unarchive-session (&optional session)
+  "Unarchive SESSION.  If in a session buffer, unarchive that session."
   (interactive)
-  (setq opencode-session-control-verbose
-        (not opencode-session-control-verbose))
-  (opencode-sessions-redisplay))
+  (opencode--set-session-archived session nil))
+
+(defun opencode--interrupt-session-tree (id)
+  "Interrupt session ID and, recursively, all the subagents it spawned."
+  (opencode-api-session-children (id)
+      children
+    (dolist (child children)
+      (opencode--interrupt-session-tree (alist-get 'id child))))
+  (opencode-api-interrupt-session (id)
+      _result))
+
+(defun opencode-abort-session (&optional arg)
+  "Abort a busy session and go back to prompt.
+With prefix ARG, also abort all subagents it spawned, recursively."
+  (interactive "P")
+  (if arg
+      (opencode--interrupt-session-tree opencode-session-id)
+    (opencode-api-interrupt-session (opencode-session-id)
+        result
+      (when (opencode--json-falsy (alist-get 'interrupted result))
+        (message "Failed to abort session.")))))
+
+(defun opencode-background-all-jobs ()
+  "Move the current session's blocking jobs to the background.
+This covers running shell commands, subagents, Code Mode scripts and
+image or video generation.  The session's turn carries on while they
+keep running, and it is woken when they finish.  Does nothing if
+there are none."
+  (interactive)
+  (unless opencode-session-id
+    (user-error "Not in an OpenCode session"))
+  (opencode-api-background-session (opencode-session-id)
+      _result))
 
 (defun opencode-compact-session ()
   "Compact the current session."
   (interactive)
   (if opencode-session-id
       (opencode-api-compact-session (opencode-session-id)
-          result
-        (unless result
-          (error "Unable to compact session")))
+          (make-hash-table)
+          _result)
     (user-error "Not in an OpenCode session")))
 
 (defun opencode-scroll-to-last-response-start ()
@@ -1401,59 +1469,6 @@ bound to the exchange ids at point."
   (backward-word 1)
   (recenter-top-bottom 0))
 
-(defun opencode-sessions-redisplay ()
-  "Refresh the session display table for DIRECTORY."
-  (interactive)
-  (opencode-api-sessions sessions
-    (let ((inhibit-read-only t)
-          (point (point))
-          (sessions (if opencode-session-control-verbose
-                        sessions
-                      (seq-remove (lambda (session)
-                                    (alist-get 'parentID session))
-                                  sessions)))
-          cache)
-      (erase-buffer)
-      (if sessions
-          (make-vtable
-           :columns '("Title"
-                      (:name "Branch" :min-width 6)
-                      (:name "Last Updated" :width 12
-                             :formatter opencode--format-time-ago
-                             :primary ascend)
-                      (:name "Files changed" :width 13 :align right)
-                      (:name "Created at" :width 10
-                             :formatter opencode--format-time-ago))
-           :objects sessions
-           :actions '("x" opencode-kill-session
-                      "R" opencode-rename-session
-                      "RET" opencode-open-session-same-window
-                      "o" opencode-open-session-same-window)
-           :getter (lambda (object column vtable)
-                     (let-alist object
-                       (pcase (vtable-column vtable column)
-                         ("Title" .title)
-                         ("Branch" (if (and .location.directory (file-exists-p .location.directory))
-                                       (let ((default-directory .location.directory))
-                                         (with-memoization
-                                             (map-elt cache .location.directory)
-                                           (magit-get-current-branch)))
-                                     "-"))
-                         ("Last Updated" (opencode--time-ago object 'updated))
-                         ("Files changed" (let-alist .summary
-                                            (if (opencode--json-falsy .files)
-                                                "none"
-                                              (format "%d  +%d-%d"
-                                                      .files
-                                                      (if (opencode--json-falsy .additions)
-                                                          0 .additions)
-                                                      (if (opencode--json-falsy .deletions)
-                                                          0 .deletions)))))
-                         ("Created at" (opencode--time-ago object 'created)))))
-           :separator-width 3
-           :keymap opencode-session-control-mode-map)
-        (insert "No sessions in " (or default-directory "unknown directory")))
-      (goto-char point))))
-
 (provide 'opencode-sessions)
 ;;; opencode-sessions.el ends here
+

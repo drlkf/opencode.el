@@ -10,9 +10,9 @@ of advantages over the official TUI:
    Emacs is a mature TUI and GUI framework, that while janky in its own way, is
    far less janky than the TUIs the new agentic coding tools have written from
    scratch. This package builds on a solid foundation of [[https://www.emacswiki.org/emacs/ComintMode][comint]], [[https://www.gnu.org/software/emacs/manual/html_mono/vtable.html][vtable]],
-   [[https://www.gnu.org/software/emacs/manual/html_node/emacs/Diff-Mode.html][diff-mode]], =markdown-mode=, emacs' completion system, and more, to offer a
-   (IMO) nicer UI. Also if you're an emacs user, the UI is more consistent: goto
-   next or previous prompt, =comint-kill-output-to-kill-ring=, and everything else
+   [[https://www.gnu.org/software/emacs/manual/html_node/emacs/Diff-Mode.html][diff-mode]], [[https://www.gnu.org/software/emacs/manual/html_node/emacs/Hideshow.html][hideshow]], =markdown-mode=, emacs' completion system, and more, to
+   offer a (IMO) nicer UI. Also if you're an emacs user, the UI is more
+   consistent: goto next or previous prompt, history search, and everything else
    works the same as in any other repl or shell based on comint mode, completion
    and filtering works the same as everywhere else in emacs, and everything is
    just a text buffer where all your usual editing and other commands work as
@@ -22,14 +22,24 @@ of advantages over the official TUI:
 2) Emacs integration
 
    - runs =opencode-file-edited-functions= after edit tool calls. The default
-     hooks will:
-     + fix parentheses with parinfer if =parinfer-rust-mode= is installed after
-       edits to emacs lisp and common lisp files
-     + reload file after edits to emacs lisp files
+     hook will reload file after edits to emacs lisp files. You can also add
+     =opencode-fix-parens= to fix parentheses with parinfer if =parinfer-rust-mode=
+     is installed after edits to lisp files.
    - calls =opencode-files-finished-editing-functions= with a list of all files
-     edited in the last assistant turn. The default hook will fix indentation
-     with =indent-region= and run flycheck and report all errors and warnings in
-     the edited files to the LLM if you have flycheck setup.
+     changed in the last assistant turn, including by shell commands, according
+     to the server's snapshot diff, so it requires a git repository and gitignored
+     files aren't included. Add =opencode-indent-files= here to
+     automatically fix indentation with =indent-region=, and
+     =opencode-flycheck-edited-files= to run flycheck and report all errors and
+     warnings in the edited files to the LLM.
+
+     #+begin_quote
+     *⚠️ WARNING:* opencode-fix-parens, opencode-indent-files, and
+     opencode-flycheck-edited-files are all disabled by default, but if you use
+     them they call revert-buffer, discarding changes in emacs in favor of llm
+     edits. I use git worktrees or just stash, if I am editing at the same time
+     as an llm.
+     #+end_quote
 
      You can set project specific hooks in
      =opencode-project-files-finished-editing-functions=. We include
@@ -41,18 +51,37 @@ of advantages over the official TUI:
      =safe-local-variable-directories= and then create a =.dir-locals.el= in the
      project directory with:
      #+begin_src elisp
-       ((nil . ((opencode-project-files-finished-editing-functions . (opencode-uv-pytest)))))
+((nil . ((opencode-project-files-finished-editing-functions . (opencode-uv-pytest)))))
      #+end_src
    - add any emacs buffer to chat context with =opencode-add-buffer-dwim=
-   - add files from dired to context with =opencode-add-file-dwim=
+   - add files to context with =opencode-add-file-dwim=
    - add selected region to context with =opencode-add-region=
+   - add function at point to context with =opencode-add-defun=
    - start a new session to fix all flycheck errors in the current buffer with
-     =opencode-fix-flycheck=
-   - integration with magit is possible, =opencode-new-worktree= will create a new
-     git branch and worktree for the current project, and start an opencode session in it
-   - =`file`= and file:line references in LLM output are turned into clickable buttons
+     =opencode-fix-flycheck=, or with a prefix argument it will just fix the
+     flycheck errors at point
+   - start a new session to diagnose and fix failed tests from the ERT results
+     buffer with =opencode-fix-ert=, bound to =o= in =ert-results-mode=. By default it
+     will diagnose all failed tests, but with a prefix argument will just
+     diagnose the test at point.
+   - =opencode-new-worktree= creates a new worktree and starts a session in it.
+     When run from inside a session, it will create a new worktree and move the
+     session into it, prompting whether to also move uncommitted changes into
+     the new worktree, if there are any.
+
+     We automatically add new worktrees to =safe-local-variable-directories= if
+     the git top level directory was already considered safe, to maintain
+     project settings like =opencode-project-files-finished-editing-functions= you
+     may have in =.dir-locals.el=
+   - =`file`= and =file:line= references in LLM output are turned into clickable buttons
+   - complete on project symbols from within chat sessions
+     In chat buffers, we set =completion-at-point-functions= to complete with
+     eglot or slime if you're connected, and to complete elisp symbols if your
+     project contains elisp. We also complete using the TAGS file if your
+     project contains one.
    - use =dabbrev-expand= in the chat window to complete long variable or function
-     names from your code buffers
+     names from your code buffers. We set =dabbrev-select-buffers-function= in the
+     chat windows, to include all other buffers from your project.
    - configure how your custom MCP and tools are displayed with =opencode-tool-formatters=
    - I use with [[https://codeberg.org/sczi/eval-elisp-mcp][eval-elisp-mcp]] when developing in elisp.
    - For python development integrated with opencode.el, with features like AI
@@ -60,42 +89,33 @@ of advantages over the official TUI:
 
 * Installation
 When this package is a bit more stable I'll package it on MELPA, for now install
-from git. This package requires Emacs 30.1, [[https://jblevins.org/projects/markdown-mode/][markdown-mode]], plus [[https://github.com/magit/magit][magit]], [[https://github.com/alphapapa/plz.el][plz]], [[https://github.com/r0man/plz-media-type][plz-media-type]],
-and a bugfix branch of [[https://github.com/sczi/plz-event-source/tree/long-lines-fix][plz-event-source]].
+from git. This package requires Emacs 30.1, [[https://jblevins.org/projects/markdown-mode/][markdown-mode]], [[https://github.com/magit/magit][magit]], [[https://github.com/alphapapa/plz.el][plz]],
+[[https://github.com/r0man/plz-media-type][plz-media-type]], and [[https://github.com/r0man/plz-event-source/][plz-event-source]]. With the following instructions
+dependencies will automatically be installed.
 ** From a release tarball
 Download =opencode-<version>.tar= from the [[https://github.com/drlkf/opencode.el/releases][releases]] page, install the
 dependencies above, then run =M-x package-install-file= on the tarball.
-** Manual
-
-Clone this repository and add it to your load path.
-
-#+BEGIN_SRC emacs-lisp
-  (add-to-list 'load-path "/path/to/opencode.el")
-  (require 'opencode)
-#+END_SRC
-** With straight.el
-#+begin_src emacs-lisp
-  (use-package opencode
-    :straight (opencode :type git :host codeberg :repo "sczi/opencode.el"))
-#+end_src
 ** Emacs use-package
 #+begin_src emacs-lisp
-  (use-package opencode 
-    :vc (:url "https://codeberg.org/sczi/opencode.el.git" :rev :newest))
+(use-package opencode 
+  :vc (:url "https://codeberg.org/sczi/opencode.el.git" :rev :newest))
 #+end_src
 ** In Doom Emacs
 add to =packages.el= and run =doom sync=
 #+begin_src emacs-lisp
-  (package! opencode
-            :recipe (:host codeberg :repo "sczi/opencode.el"))
+(package! opencode
+  :recipe (:host codeberg :repo "sczi/opencode.el"))
 #+end_src
 
 * Connecting
-=M-x opencode= connects to the shared opencode background service described by
-=~/.local/state/opencode/service.json=, starting it with =opencode service start=
-if it isn't already running or healthy. Then it opens a
-[[#6679896c-5b9d-4e87-9e03-6ed060dec278][Session Management]] buffer for the current project. =M-x opencode-connect= does
-the same without opening a project buffer.
+** Automatic
+=M-x opencode= will try to connect to an opencode server at
+=opencode-host:opencode-port= or will start a headless opencode server if one
+isn't already running. Then it opens a [[#6679896c-5b9d-4e87-9e03-6ed060dec278][Session Management]] buffer for the current
+project.
+** Manual
+=M-x opencode-connect= will prompt for the host and port of an opencode server to
+connect to.
 
 * Project Management
 In opencode, sessions are grouped by project, where each git repository is a
@@ -103,7 +123,9 @@ different project. Different git worktrees for the same repository will be
 grouped in the same project. Sessions started in directories outside of any git
 repository will go in the global =/= project. =opencode-select-project= will fuzzy
 complete on all projects and open the [[#6679896c-5b9d-4e87-9e03-6ed060dec278][Session Management]] buffer for the project
-you select.
+you select. When creating a new git repository or adding a git remote, you need
+to run =opencode-reload-locations= for the OpenCode server to pick up the changed
+project.
 
 * Session Management
 :PROPERTIES:
@@ -112,24 +134,49 @@ you select.
 [[file:screenshots/session_management.png]]
 
 Here you see a table view with information on all sessions for a given project.
+You can configure what columns are shown with =opencode-session-control-table-columns=.
+
+With a claude subscription plan, the cost column will show an estimate in
+dollars at API pricing, and show the estimated percent of the 5 hour limit a
+session has used.
+
+The mode line shows the actual usage of your 5 hour and weekly limits, as last
+reported by Claude Code. Until a claude-agent session makes a request, it is
+read from the most recent one, so can under report if you use claude outside of
+opencode.
+
+PRs are welcome to add this information for providers of other subscription
+plans you may have.
 
 Shortcuts to act on the session at point:
 
-|     Key      | Description      |
-|--------------+------------------|
-|     <c>      |                  |
-|     =x=      | kill session     |
-|     =R=      | rename session   |
-| =RET= or =o= | open the session |
+|     Key      | Description       |
+|--------------+-------------------|
+|     <c>      |                   |
+|     =x=      | kill session      |
+|      a       | archive session   |
+|      u       | unarchive session |
+|     =R=      | rename session    |
+| =RET= or =o= | open the session  |
+
+When a region is selected, =x=, =a=, and =u= will operate on every selected session.
 
 Buffer-wide shortcuts:
 
-| Key | Description                                        |
-|-----+----------------------------------------------------|
-| <c> |                                                    |
-| =n= | new session                                        |
-| =M= | toggle MCP - fuzzy completes on all available MCPs |
-| =v= | toggle verbose - whether to show subagent sessions |
+| Key | Description                                                                      |
+|-----+----------------------------------------------------------------------------------|
+| <c> |                                                                                  |
+| =n= | new session                                                                      |
+| =M= | toggle MCP - fuzzy completes on all available MCPs                               |
+| =v= | toggle verbose - whether to show subagent sessions, as a tree under their parent |
+|  A  | toggle display of archived sessions                                              |
+
+When a session is busy, you will see a busy indicator (⏳) by its row in the
+table. When a session has raised a notification (response finished, form, or
+permission prompt), you'll see a "✦" by its row until you've visited the
+session. These are the same sessions you can visit with =opencode-select-idle=. If
+the session had an error, you'll see a ❌ instead of ✦. A 🗄 will be shown for
+archived sessions, which are not displayed by default (toggle their display with =A=).
 
 * Chat Sessions
 [[file:screenshots/session.png]]
@@ -142,64 +189,117 @@ indicator for if the session is idle or busy. User prompts are shown with a blue
 margin highlight, information about tool calls in green, and reasoning in brown.
 These colors can be configured through the =opencode-*-margin-highlight= faces.
 
-|       Key        | Description                                                                                                                                                                                                                |
-|------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-|       <c>        |                                                                                                                                                                                                                            |
-|    =C-c C-y=     | yank code block at point                                                                                                                                                                                                   |
-|     =C-c Y=      | Copy the full conversation as a Markdown transcript, including reasoning and tool outputs. @@html:<br>@@ Useful to gather context in OpenCode, and then iterate on a plan in webchat if webchat has separate usage limits. |
-|    =C-c C-c=     | cancel the current request                                                                                                                                                                                                 |
-|    =C-c C-p=     | respond to a permission request                                                                                                                                                                                            |
-|     =C-c x=      | delete this session                                                                                                                                                                                                        |
-|      =TAB=       | cycle through available primary agents                                                                                                                                                                                     |
-|     =C-c r=      | rename this session                                                                                                                                                                                                        |
-|     =C-c n=      | start a new session in the same project                                                                                                                                                                                    |
-|     =C-c l=      | list and select from all sessions in the same project                                                                                                                                                                      |
-|     =C-c c=      | fuzzy select a child session to open - children are all subagent  sessions spawned by this session                                                                                                                         |
-|     =C-c C=      | compact session                                                                                                                                                                                                            |
-|     =C-c t=      | scroll to the top of the text part of the last assistant response                                                                                                                                                          |
-|     =C-c p=      | open parent session - when in a subagent session, open the session that spawned it                                                                                                                                         |
-|     =C-c f=      | select a file to add to context, if called with a prefix argument then select a directory                                                                                                                                  |
-|     =C-c b=      | select a buffer to add to context                                                                                                                                                                                          |
-| =M-x yank-media= | add an image from clipboard to context                                                                                                                                                                                     |
-|     =C-c m=      | select model                                                                                                                                                                                                               |
-|     =C-c v=      | select model variant                                                                                                                                                                                                       |
-|     =C-c M=      | select an MCP to toggle                                                                                                                                                                                                    |
-|     =C-c F=      | fork session from message at point - use this when a model responds badly to avoid polluting context with the bad response                                                                                                 |
-|     =C-c R=      | revert all edits done by this session after the message at point                                                                                                                                                           |
-|       =/=        | when at the start of a user prompt, select a slash command to run                                                                                                                                                          |
-|       =@=        | reference a sub-agent                                                                                                                                                                                                      |
+Reasoning, tool output, and the diffs of edits are folded with =hs-minor-mode=,
+leaving their first line visible. Click the ellipsis or use =hs-toggle-hiding=
+(=C-c @ C-c=) on the first line to expand them, and =hs-show-all= (=C-c @ C-M-s=)
+to expand everything.
+
+Imenu contains all user messages for the session, so you can use =consult-imenu=
+to quickly search through and jump to past messages.
+
+Images are displayed inline. Math formula rendering (=latex= and =dvisvgm=)
+needs upstream's =markdown-ts-mode= renderer and is disabled in this fork, which
+uses =markdown-mode= for Emacs 30 support. Upstream installs them on arch linux
+with:
+#+begin_src sh
+pacman -Sy texlive-latex texlive-latexrecommended texlive-fontsrecommended dvisvgm
+#+end_src
+
+|    Key    | Description                                                                                                                                                                                                                |
+|-----------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+|    <c>    |                                                                                                                                                                                                                            |
+|   =RET=   | send input, while a request runs it steers it: the model sees it after its next step                                                                                                                                       |
+|  =C-RET=  | send input, queued while a request runs: it's shown pending, and sent when the request finishes                                                                                                                            |
+| =C-c C-y= | yank code block at point                                                                                                                                                                                                   |
+|  =C-c y=  | yank-media, adds an image from clipboard to context                                                                                                                                                                        |
+|  =C-c Y=  | Copy the full conversation as a Markdown transcript, including reasoning and tool outputs. @@html:<br>@@ Useful to gather context in OpenCode, and then iterate on a plan in webchat if webchat has separate usage limits. |
+| =C-c C-c= | cancel the current request, with a prefix argument also cancels background subagents                                                                                                                                       |
+| =C-c C-p= | respond to a permission request or question                                                                                                                                                                                |
+|  =C-c x=  | delete this session                                                                                                                                                                                                        |
+|   =TAB=   | cycle through available primary agents                                                                                                                                                                                     |
+|  =C-c R=  | rename this session                                                                                                                                                                                                        |
+|  =C-c n=  | start a new session in the same project                                                                                                                                                                                    |
+|  =C-c l=  | list and select from all sessions in the same project                                                                                                                                                                      |
+|  =C-c c=  | fuzzy select a child session to open - children are all subagent  sessions spawned by this session                                                                                                                         |
+|  =C-c C=  | compact session                                                                                                                                                                                                            |
+|  =C-c t=  | scroll to the top of the text part of the last assistant response                                                                                                                                                          |
+|  =C-c p=  | open parent session - when in a subagent session, open the session that spawned it                                                                                                                                         |
+|  =C-c f=  | select a file to add to context, if called with a prefix argument then select a directory                                                                                                                                  |
+|  =C-c b=  | /btw — ask a side question about the conversation without adding to it, the answer opens in a new buffer                                                                                                                   |
+|  =C-c B=  | select a buffer to add to context                                                                                                                                                                                          |
+|  C-c C-b  | send all shell and other jobs blocking the session to the background                                                                                                                                                       |
+|  =C-c m=  | select model                                                                                                                                                                                                               |
+|  =C-c g=  | switch to the Build agent and send "go"                                                                                                                                                                                    |
+|  =M-TAB=  | cycle to the next reasoning level                                                                                                                                                                                          |
+| =M-S-TAB= | cycle to the previous reasoning level                                                                                                                                                                                      |
+|  =C-c M=  | select an MCP to toggle                                                                                                                                                                                                    |
+|  =C-c s=  | toggle the sidebar                                                                                                                                                                                                         |
+|  =C-c F=  | fork session from message at point                                                                                                                                                                                         |
+|  =C-c r=  | revert all edits done by this session after the message at point                                                                                                                                                           |
+|  =C-c e=  | ediff changes during the turn of the message at point                                                                                                                                                                      |
+|    =/=    | when at the start of a user prompt, select a slash command to run                                                                                                                                                          |
+|    =@=    | reference a sub-agent                                                                                                                                                                                                      |
 
 * Notifications
-If a session buffer and frame is not active, emacs will show a notification when that session's response has finished, so that you can go work on other stuff and be notified when the agent has finished.
+If a session buffer and frame is not active, emacs will show a notification when
+that session's response has finished, so that you can go work on other stuff and
+be notified when the agent has finished. You can visit the session that last
+raised a notification with =opencode-visit-last-idle=, or prompt for all sessions
+that haven't been visited since their last notification with =opencode-select-idle=.
+
+* Usage statistics
+=opencode-stats= shows statistics on model, project, and tool usage, along with a
+heatmap of activity and a graph of token usage over time. You can click on a bar
+in the graph or a square in the heatmap to go to that time period. When the time
+period is one day, it will also show a table with information about sessions
+active during that day, and clicking on a session will open it. A header at the
+top shows the keybindings you can use to change the time period or information shown.
+
+* Sidebar
+=C-c s= toggles the display of a sidebar with information about the active session
+and the turn at point. =RET= on an MCP in the sidebar will toggle it. =RET= on a
+subagent or background shell in the Jobs section will open it, and =x= will cancel
+it. You can configure what is shown in the sidebar with =opencode-sidebar= and
+define your own sidebar sections with =opencode-sidebar-define-section=.
 
 * Commands
 #+begin_src emacs-lisp :results table :colnames '("Command" "Description") :exports results
 (cl-loop for command in '(opencode opencode-connect opencode-disconnect
-                          opencode-select-project opencode-select-open-session
+                          opencode-select-project opencode-select-session opencode-select-open-session
                           opencode-new-worktree opencode-new-session
                           opencode-select-idle opencode-visit-last-idle
-                          opencode-add-file-dwim opencode-add-region opencode-add-buffer-dwim
-                          opencode-fix-flycheck)
+                          opencode-add-file-dwim opencode-add-region opencode-add-defun
+                          opencode-add-buffer-dwim opencode-fix-flycheck opencode-reload-locations
+                          opencode-unrevert-all opencode-fix-ert opencode-list-connections
+                          opencode-consult-sessions opencode-stats)
          collect (list command
                        (string-join (string-lines (documentation command)) " ")))
 #+end_src
 
 #+RESULTS:
-| Command                      | Description                                                                                                                                                                                                                                          |
-|------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| opencode                     | Open opencode sessions control buffer for the current project directory. Connects to the shared opencode background service, starting it if necessary.                                                                                               |
-| opencode-connect             | Connect to the shared opencode background service. Starts it via ‘opencode-command’ if it isn't already running. Runs ON-CONNECT once connected, if given.                                                                                           |
-| opencode-disconnect          | Disconnect from opencode server, optionally log EVENT.                                                                                                                                                                                               |
-| opencode-select-project      | Completing read to prompt which project to select.                                                                                                                                                                                                   |
-| opencode-select-open-session | Select among open session buffers.                                                                                                                                                                                                                   |
-| opencode-new-worktree        | Create a new git branch, and worktree prompting for a name. Then open an opencode session in it.                                                                                                                                                     |
-| opencode-new-session         | Create a new session. With a prefix argument it will ask for TITLE. Without it will use a default title and then automatically generate one. If CALLBACK is given, it will be called with the session after it is created.  (fn &key TITLE CALLBACK) |
-| opencode-select-idle         | Select a session that hasn’t been visited since it went idle.                                                                                                                                                                                        |
-| opencode-visit-last-idle     | Open the most recent session to notify as idle.                                                                                                                                                                                                      |
-| opencode-add-file-dwim       | If in Dired, add all marked files, or file at point if none marked. Otherwise add the current buffer’s file. Otherwise prompt for file in current project.                                                                                           |
-| opencode-add-region          | Add the active region to context.                                                                                                                                                                                                                    |
-| opencode-add-buffer-dwim     | Add current buffer or prompt for one to add.                                                                                                                                                                                                         |
-| opencode-fix-flycheck        | Start a new opencode session to fix the current buffer’s Flycheck errors.                                                                                                                                                                            |
+| Command                      | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+|------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| opencode                     | Open opencode sessions control buffer for the current project directory. It’s on the current connection’s server, or with a prefix argument the SERVER in ‘opencode-servers’ read from the minibuffer.  Connects to the server if needed, starting it if it isn’t running and its :auto-start allows it.  If the directory isn’t on the server’s host, a project of the server is read from the minibuffer instead.                                                                 |
+| opencode-connect             | Connect to the opencode server at HOST and PORT. It’s named after the server in ‘opencode-servers’ with that host and port, if there is one, otherwise HOST:PORT.  It becomes the default connection. The server isn’t started if it isn’t running.                                                                                                                                                                                                                                 |
+| opencode-disconnect          | Disconnect from the current connection’s opencode server. With prefix argument ALL, disconnect from all of them.  If Emacs started the server, it’s killed.                                                                                                                                                                                                                                                                                                                         |
+| opencode-select-project      | Completing read to prompt which project to select. It’s on CONNECTION’s server, defaulting to the current connection.                                                                                                                                                                                                                                                                                                                                                               |
+| opencode-select-session      | Select and open a session from the current project, sorted by last updated time. With consult, C-SPC previews the session under point.                                                                                                                                                                                                                                                                                                                                              |
+| opencode-select-open-session | Select among open session buffers.                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| opencode-new-worktree        | Create a worktree of the current project and open a new session in it. The server creates it with a detached HEAD in its worktree directory, configured by opencode’s worktree.directory setting.  The server picks its NAME, or with a prefix argument it’s read from the minibuffer.  In a session buffer the session is moved to the worktree instead, to the same subdirectory of it.  If its current tree has uncommitted changes, it asks whether to move them along with it. |
+| opencode-new-session         | Create a new session. With a prefix argument it will ask for TITLE. Without it will use a default title and then automatically generate one. If CALLBACK is given, it will be called with the session after it is created. If INITIAL-PROMPT is given, it is sent after CALLBACK is called.  (fn &key TITLE CALLBACK INITIAL-PROMPT)                                                                                                                                                |
+| opencode-select-idle         | Select a session that hasn’t been visited since it went idle.                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| opencode-visit-last-idle     | Open the most recent session to notify as idle.                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| opencode-add-file-dwim       | If in Dired, add all marked files, or file at point if none marked. Otherwise add the current buffer’s file. Otherwise prompt for file in current project.                                                                                                                                                                                                                                                                                                                          |
+| opencode-add-region          | Add the active region to context. If the buffer visits a file, the region is sent with its file name and line numbers.                                                                                                                                                                                                                                                                                                                                                              |
+| opencode-add-defun           | Add the defun at point to context, as a region. If the buffer visits a file, the defun is sent with its file name and line numbers.                                                                                                                                                                                                                                                                                                                                                 |
+| opencode-add-buffer-dwim     | Add current buffer or prompt for one to add.                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| opencode-fix-flycheck        | Start a new opencode session to fix the current buffer’s Flycheck errors. With a prefix argument AT-POINT, only fix the errors at point.                                                                                                                                                                                                                                                                                                                                            |
+| opencode-reload-locations    | Make the server resolve the project of each directory again. Run this after a directory’s project changes, such as on ‘git init’, its first commit or adding a remote.                                                                                                                                                                                                                                                                                                              |
+| opencode-unrevert-all        | Unrevert all reverted messages in the current session.                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| opencode-fix-ert             | Start a new opencode session to diagnose and fix ERT test failures. Uses all unexpected results in the current ERT results buffer. With a prefix argument AT-POINT, only use the test at point.                                                                                                                                                                                                                                                                                     |
+| opencode-list-connections    | List the connections to opencode servers. The default connection is marked with *.                                                                                                                                                                                                                                                                                                                                                                                                  |
+| opencode-consult-sessions    | Run ‘consult-line-multi’ across open opencode sessions of the current project. With prefix arg ALL, search all open opencode sessions.                                                                                                                                                                                                                                                                                                                                              |
+| opencode-stats               | Show usage statistics of opencode sessions for this year so far. They’re of all projects, or with a prefix argument PROJECT of the project of ‘default-directory’.  See ‘opencode-stats-mode’ for its keys.                                                                                                                                                                                                                                                                         |
 
 * Question Tool
 #+CAPTION: Single choice question
@@ -219,6 +319,35 @@ questions, selecting an option will immediately submit that response. For
 multiple choice questions, select the options you want and then press =C-c C-c= to
 submit.
 
+To look at other buffers before answering, press =q= to put the question aside.
+It's prompted again when you return to its session buffer, or with =C-c C-p=.
+
+Other requests for input from the server, like web search consent and MCP server
+elicitations, are prompted the same way. Text and numbers are read in the
+minibuffer. MCP elicitations aren't tied to a session so they're prompted right
+away.
+
+* Multiple OpenCode connections and TRAMP
+You can configure =opencode-servers= with a list of different opencode servers.
+=opencode-default-server= is the one we connect to by default, or you can set
+project specific defaults with =opencode-project-servers=. If you are visiting a
+remote TRAMP buffer, it will also try and default to the entry in
+=opencode-servers= that matches the tramp connection.
+
+=opencode= with a prefix argument will prompt for which server you want to connect
+to, and =opencode-disconnect= with a prefix argument will disconnect from all
+servers as opposed to just the current one.
+
+In any session or session management buffer, =C-c C-x n= and =C-c C-x p= will set
+the default connection to the next or previous option among the currently
+connected servers, and =C-c C-x c= or =opencode-list-connections= will open a
+connection management buffer. There =d= will set a server as the current default,
+=x= will disconnect from a server, =R= will restart a server process if it was
+started by emacs, =g= will refresh the list, and =RET= will prompt for a project to
+open from that server. =c=, or =opencode-connect= will prompt for a host, port, and
+password to connect to a server that is not already configured in
+=opencode-servers=.
+
 * Security
 Opencode's permission system, especially for bash, is not nearly as fine-grained
 as claude's. However, I don't think this really matters. Any coding agent with
@@ -234,22 +363,57 @@ rather than creating and deleting copies. Then from your somewhat more secure
 and non AI-infected development environment, review and then pull the changes
 from the shared folder.
 
-* Performance
-Make sure you are using my branch of [[https://github.com/sczi/plz-event-source/tree/long-lines-fix][plz-event-source]] with a major performance
-fix, and set both =comint-scroll-show-maximum-output= and
-=comint-move-point-for-output= to nil.
+opencode.el sets a random password for the opencode server we start, to guard
+against a [[https://cy.md/opencode-rce/][history]] of [[https://github.com/anomalyco/opencode/security/advisories/GHSA-c83v-7274-4vgp][vulnerabilities]] in [[https://securitylabs.datadoghq.com/articles/opencode-upgrade-remote-code-execution/][OpenCode's server]].
+
+* Bugs
+Known bugs in other packages that affect users of opencode.el are documented in
+[[file:Bugs.org][Bugs.org]]. For bugs in opencode.el itself, see the issue tracker.
+
+* Contributing
+PRs for relatively small changes or fixes are welcome. For large new features or
+changes, please instead open an issue with a markdown specification we can
+discuss.
 
 * Configuration
-- =opencode-command= configures the opencode executable used to run
-  =opencode service start= when the shared background service isn't already
-  running
+- =opencode-command= and =opencode-serve-command= can be used to configure how to
+  run a headless opencode server
+- =opencode-host= and =opencode-port= are the default host and port to use with =M-x opencode-connect=
+- =opencode-server-password= configures how to authenticate to the opencode server
 - the =opencode-faces= group configures faces used when displaying sessions
 - =opencode-toast-function= is used to show toast notifications
 - =opencode-file-edited-functions= is a hook run after edit tool calls
 - =opencode-files-finished-editing-functions= is a hook run after the assistant
-  response finishes, with all files that it edited
+  response finishes, with all files changed during it
 - =opencode-project-files-finished-editing-functions= is a buffer local hook run
   after the assistant response finishes, that you can use for example to run
   your test suite and report errors back the to the LLM
 - =opencode-session-deleted-functions= is a hook run when a session is deleted
 - =opencode-tool-formatters= can be used to control how tools are displayed
+- =opencode-shown-outputs= lists what to show unfolded: =reasoning=, tool
+  names like =shell= or =edit=, or =shell-non-zero= to show shell tool output only when the
+  command failed. Shell commands you run yourself are always shown. Shown outputs
+  can still be folded the same way
+- =opencode-open-same-window= controls whether to open opencode buffers
+  (sessions, session control, stats) in a new window or in the current window
+- =opencode-session-control-table-columns= configures what columns are shown in
+  the session management buffer
+- =opencode-mode-line-process=, =opencode-header-line-format=,
+  =opencode-overflow-format= and =opencode-mode-line-format= configure the session
+  information shown in the mode line and header line
+- =opencode-servers=, =opencode-default-server=, and =opencode-project-servers= for
+  when you need to connect to multiple opencode servers
+- =opencode-inline-images= and =opencode-inline-image-max-size= configure inline
+  display of images
+- =opencode-render-latex=, =opencode-latex-preamble= and =opencode-latex-scale=
+  configure display of =$...$= and =$$...$$= math as images
+- =opencode-sidebar=, =opencode-sidebar-auto=, =opencode-sidebar-width=, =opencode-sidebar-side=,
+  =opencode-sidebar-speed-start=, =opencode-sidebar-updated-after=,
+  =opencode-sidebar-test-file-regexp=, and =opencode-sidebar-doc-extensions=
+  configure the sidebar display
+- =opencode-session-initial-turns= configures how many turns of history to load by
+  default when loading old sessions
+
+# Local Variables:
+# flycheck-org-lint-disabled-checkers: (invalid-id-link wrong-header-value)
+# End:

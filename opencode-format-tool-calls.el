@@ -39,91 +39,101 @@ BODY is evaluated inside `(let-alist tool-args ...)'."
                ,@body)))))
 
 (opencode-define-tool-formatter "edit"
-    (concat "edit " .filePath ":\n"
-            (opencode--fenced-block
-             (opencode--format-edit-diff .oldString .newString) "diff")))
+  (concat "✏ edit " .path ":\n"
+          (opencode--fenced-block
+           (opencode--format-edit-diff .oldString .newString) "diff")))
 
-(opencode-define-tool-formatter "apply_patch"
-    (concat "apply_patch:\n"
-            (opencode--fenced-block
-             (opencode--format-apply-patch .patchText) "diff")))
+(opencode-define-tool-formatter "patch"
+  (concat "✏ patch:\n"
+          (opencode--fenced-block
+           (opencode--format-apply-patch .patchText) "diff")))
 
 (opencode-define-tool-formatter "write"
-    (format "write %s" .filePath))
+  (format "📝 write %s" .path))
 
 (opencode-define-tool-formatter "read"
-    (if (and .offset .limit)
-        (format "read `%s:%d` limit=%d"
-                .filePath .offset .limit)
-      (format "read %s" .filePath)))
+  (if (and .offset .limit)
+      (format "📖 read `%s:%d` limit=%d"
+              .path .offset .limit)
+    (format "read %s" .path)))
 
 (opencode-define-tool-formatter "grep"
-    (concat
-     (format "grep \"%s\"" .pattern)
-     (when (or .include .path)
-       (format " in %s" (or .include .path)))))
+  (concat
+   "🔍 grep " (opencode--code-span .pattern)
+   (when (or .include .path)
+     (concat " in "
+             (opencode--code-span
+              (or .include (opencode--relative-path-for-display .path)))))))
 
-(opencode-define-tool-formatter "bash"
-    (concat (when .description
-              (format "# %s\n" .description))
-            (format "$ %s" .command)))
+(opencode-define-tool-formatter "shell"
+  ;; `opencode--insert-tool-block' displays the `$ ' prompt, so it's not
+  ;; parsed as bash or as Markdown math
+  (opencode--fenced-block .command "bash"))
+
+(opencode-define-tool-formatter "execute"
+  (concat "⚡ Code Mode:\n"
+          (opencode--fenced-block .code "js")))
 
 (opencode-define-tool-formatter "websearch"
-    (format "websearch \"%s\"" .query))
-
-(opencode-define-tool-formatter "call_omo_agent"
-    (format "call_omo_agent: %s\n\n%s" .description .prompt))
+  (format "🌐 websearch \"%s\"" .query))
 
 (opencode-define-tool-formatter "glob"
-    (if .path
-        (format "glob \"%s\" in %s"
-                .pattern
-                (opencode--relative-path-for-display .path))
-      (format "glob \"%s\"" .pattern)))
+  (concat
+   "🔍 glob " (opencode--code-span .pattern)
+   (when .path
+     (concat " in "
+             (opencode--code-span
+              (opencode--relative-path-for-display .path))))))
 
 (opencode-define-tool-formatter "todowrite"
-    (opencode--format-todos .todos))
+  (opencode--format-todos .todos))
 
 (opencode-define-tool-formatter "question"
-    (opencode--format-questions .questions))
+  (opencode--format-questions .questions))
 
-(opencode-define-tool-formatter "task"
-    (if (string= "explore" .subagent_type)
-        (format "🔍 Explore: %s" .description)
-      (format "🤖 Subagent Task: %s" .description)))
-
-;; V2 may name this tool "subagent" instead of "task"; register both.
-(setf (alist-get "subagent" opencode-tool-formatters nil nil #'equal)
-      (alist-get "task" opencode-tool-formatters nil nil #'equal))
-
-(defun opencode--tool-content-text (content)
-  "Join the text-type entries of Tool.Content array CONTENT into one string."
-  (mapconcat (lambda (item) (or (alist-get 'text item) ""))
-             (seq-filter (lambda (item) (equal (alist-get 'type item) "text")) content)
-             "\n"))
+(opencode-define-tool-formatter "subagent"
+  (if (string= "explore" .agent)
+      (format "🔍 Explore: %s" .description)
+    (format "🤖 %s: %s"
+            (if (and (stringp .agent) (not (string-empty-p .agent)))
+                .agent
+              "Subagent")
+            .description)))
 
 (defun opencode--format-tool-call (tool input)
-  "Format TOOL call with INPUT arguments for display."
+  "Format TOOL call with INPUT arguments for display.
+A call with no INPUT, as when it was malformed, shows just the tool name.
+Input a tool's formatter can't handle, as when a model sent malformed
+arguments, is shown generically."
   (when (alist-get 'path input)
+    (setq input (copy-alist input))
     (setf (alist-get 'path input) (opencode--relative-path-for-display (alist-get 'path input))))
 
-  (if-let (tool-formatter (cdr (assoc-string tool opencode-tool-formatters)))
-      (funcall tool-formatter input)
-    (if (= 1 (length input))
-        (let ((arg (cdar input)))
-          (format "%s%s%s"
-                  tool
-                  (if (string-match-p "\n" arg)
-                      "\n"
-                    " ")
-                  arg))
-      ;; Multiple arguments: tool-name, then arg-name: value per line
-      (concat tool " ["
-              (mapconcat (lambda (pair)
-                           (format "%s=%s" (car pair) (cdr pair)))
-                         input
-                         ", ")
-              "]"))))
+  (or (when-let* ((tool-formatter (and input
+                                       (cdr (assoc-string tool opencode-tool-formatters)))))
+        (ignore-errors (funcall tool-formatter input)))
+      (opencode--format-tool-call-generic tool input)))
+
+(defun opencode--format-tool-call-generic (tool input)
+  "Format TOOL call with INPUT arguments, without a tool specific formatter."
+  (cond
+   ((null input) tool)
+   ((= 1 (length input))
+    (let ((arg (format "%s" (cdar input))))
+      (format "%s%s%s"
+              tool
+              (if (string-match-p "\n" arg)
+                  "\n"
+                " ")
+              arg)))
+   ;; Multiple arguments: tool-name, then arg-name: value per line
+   (t
+    (concat tool " ("
+            (mapconcat (lambda (pair)
+                         (format "%s=%s" (car pair) (cdr pair)))
+                       input
+                       ", ")
+            ")"))))
 
 (defun opencode--format-todos (todos)
   "Return TODOS as a markdown todo list."
@@ -141,18 +151,6 @@ BODY is evaluated inside `(let-alist tool-args ...)'."
    todos
    "\n"))
 
-(defun opencode--fenced-block (text language)
-  "Return TEXT in a LANGUAGE fence longer than any backtick run in TEXT."
-  (let ((length 3)
-        (start 0))
-    (while (string-match "`+" text start)
-      (setq length (max length (1+ (- (match-end 0) (match-beginning 0))))
-            start (match-end 0)))
-    (let ((fence (make-string length ?`)))
-      (concat fence language "\n" text
-              (unless (string-suffix-p "\n" text) "\n")
-              fence))))
-
 (defun opencode--format-edit-diff (old-string new-string)
   "Generate diff output comparing OLD-STRING to NEW-STRING."
   (with-temp-buffer
@@ -164,7 +162,10 @@ BODY is evaluated inside `(let-alist tool-args ...)'."
           (insert new-string)
           (insert "\n")
           (with-temp-buffer
-            (let ((inhibit-read-only t))
+            (let ((inhibit-read-only t)
+                  ;; `diff-mode' would look up the directory's local
+                  ;; variables for every diff.
+                  (enable-dir-local-variables nil))
               ;; Run diff synchronously into this temp buffer
               (diff-no-select old-buf new-buf nil t (current-buffer))
               ;; Delete first 3 lines (diff command, ---, +++)
@@ -179,7 +180,7 @@ BODY is evaluated inside `(let-alist tool-args ...)'."
               (buffer-string))))))))
 
 (defun opencode--format-apply-patch (patch-text)
-  "Return PATCH-TEXT formatted for `apply_patch' display."
+  "Return PATCH-TEXT formatted for `patch' tool display."
   (with-temp-buffer
     (insert patch-text)
     (goto-char (point-min))

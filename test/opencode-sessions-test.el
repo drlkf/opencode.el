@@ -5,6 +5,7 @@
 (require 'etags)
 (require 'opencode)
 (require 'opencode-sessions)
+(require 'opencode-stats)
 (require 'opencode-test-helpers)
 
 (defmacro opencode-session-test--with-stubbed-api (active &rest body)
@@ -362,6 +363,86 @@ References in reasoning aren't buttons."
         ;; the prompt before it stays hidden
         (should (get-char-property (1- start) 'invisible))
         (should (opencode-session-test--margin-p start))))))
+
+;; Evil is optional
+(defvar opencode-sidebar-mode-map)
+(declare-function evil-define-key* "ext:evil-core")
+(declare-function evil-local-mode "ext:evil-core")
+(declare-function evil-normal-state "ext:evil-states")
+(declare-function evil-normalize-keymaps "ext:evil-core")
+(declare-function opencode-stats--keys-help "opencode-stats")
+
+(defun opencode-session-test--evil-keys (mode &rest keys)
+  "Return the normal state bindings of KEYS in a new buffer in MODE."
+  (with-temp-buffer
+    (funcall mode)
+    (evil-local-mode 1)
+    (evil-normal-state)
+    (evil-normalize-keymaps)
+    (mapcar (lambda (key) (key-binding (kbd key))) keys)))
+
+(ert-deftest opencode-evil-opt-out-test ()
+  "The evil bindings are only installed if enabled when a mode starts."
+  (skip-unless (require 'evil nil t))
+  (let ((opencode-stats-mode-map (define-keymap "w" 'mode-w)))
+    (let ((opencode-evil-integration nil))
+      (should (equal (opencode-session-test--evil-keys 'opencode-stats-mode "w")
+                     '(evil-forward-word-begin))))
+    (should (equal (opencode-session-test--evil-keys 'opencode-stats-mode "w")
+                   '(opencode-stats-week)))))
+
+(ert-deftest opencode-evil-user-bindings-test ()
+  "User evil bindings win, made before or after the defaults are installed."
+  (skip-unless (require 'evil nil t))
+  (require 'opencode-sidebar)
+  (dolist (user-first '(t nil))
+    ;; The parent having evil bindings is like evil-collection's for
+    ;; `magit-section-mode-map'
+    (let* ((parent (make-sparse-keymap))
+           (opencode-sidebar-mode-map (define-keymap :parent parent))
+           (bind (lambda ()
+                   (evil-define-key* 'normal opencode-sidebar-mode-map
+                     "q" nil
+                     "gx" 'user-gx
+                     "w" 'user-w))))
+      (evil-define-key* 'normal parent "q" 'parent-q "P" 'parent-P)
+      (when user-first (funcall bind))
+      (opencode-session-test--evil-keys 'opencode-sidebar-mode)
+      (unless user-first (funcall bind))
+      (should (eq (keymap-parent opencode-sidebar-mode-map) parent))
+      ;; twice, as setup runs in every new buffer
+      (dotimes (_ 2)
+        (should (equal (opencode-session-test--evil-keys
+                        'opencode-sidebar-mode "w" "g x" "g r" "g g" "P")
+                       '(user-w user-gx opencode-sidebar-refresh
+                         evil-goto-first-line parent-P)))
+        (should-not (memq (car (opencode-session-test--evil-keys
+                                'opencode-sidebar-mode "q"))
+                          '(opencode-sidebar-toggle)))))))
+
+(ert-deftest opencode-evil-shell-output-test ()
+  "The shell output buffer's keys work in normal state."
+  (skip-unless (require 'evil nil t))
+  (require 'opencode-sidebar)
+  (should (equal (opencode-session-test--evil-keys
+                  'opencode-shell-output-mode "x" "g r" "q")
+                 '(opencode-shell-output-kill opencode-shell-output-refresh
+                   quit-window))))
+
+(ert-deftest opencode-evil-stats-help-test ()
+  "The stats help line shows evil keys the user rebound."
+  (skip-unless (require 'evil nil t))
+  (let ((opencode-stats-mode-map (copy-keymap opencode-stats-mode-map)))
+    (evil-define-key* 'normal opencode-stats-mode-map
+      "w" 'user-w "W" 'opencode-stats-week)
+    (with-temp-buffer
+      (opencode-stats-mode)
+      (evil-local-mode 1)
+      (evil-normal-state)
+      (let ((help (substring-no-properties (opencode-stats--keys-help))))
+        (should (string-search "W week" help))
+        (should (string-search "m month" help))
+        (should (string-search "g r refresh" help))))))
 
 (ert-deftest opencode-session-before-first-prompt-test ()
   "Fork and revert refuse, without a request, before the first prompt."

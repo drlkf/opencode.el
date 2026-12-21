@@ -35,7 +35,8 @@ add to =packages.el= and run =doom sync=
   :recipe (:host github :repo "sczi/opencode.el"))
 #+end_src
 
-* Global Shortcuts
+* Keybindings
+** Global Shortcuts
 :PROPERTIES:
 :CUSTOM_ID: global-shortcuts
 :END:
@@ -60,6 +61,19 @@ I use the following global shortcuts for opencode.el in doom emacs:
       :map ert-results-mode-map
       "o" 'opencode-fix-ert)
 #+end_src
+** Evil
+:PROPERTIES:
+:CUSTOM_ID: evil
+:END:
+If you use evil, we set evil keybindings in some opencode.el modes by default.
+Change or disable them with =evil-define-key= on the mode's keymap, your bindings
+always take precedence:
+#+begin_src elisp
+(with-eval-after-load 'opencode-stats
+  ;; remove a keybinding we set by default
+  (evil-define-key 'normal opencode-stats-mode-map "w" nil))
+#+end_src
+To not have them at all, set =opencode-evil-integration= to nil.
 
 * Connecting
 :PROPERTIES:

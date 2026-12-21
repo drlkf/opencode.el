@@ -1284,7 +1284,8 @@ and then it's no longer followed."
 It's followed while the command runs."
   :interactive nil
   (setq-local window-point-insertion-type t)
-  (add-hook 'kill-buffer-hook #'opencode-shell-output--stop nil t))
+  (add-hook 'kill-buffer-hook #'opencode-shell-output--stop nil t)
+  (opencode--evil-setup))
 
 (defun opencode-sidebar-refresh ()
   "Refetch everything the sidebar shows."
@@ -1299,19 +1300,14 @@ It's followed while the command runs."
   "g" #'opencode-sidebar-refresh
   "q" #'opencode-sidebar-toggle)
 
-(with-eval-after-load 'evil
-  (when (fboundp 'evil-define-key*)
-    (evil-define-key* 'normal opencode-sidebar-mode-map
-      "gr" #'opencode-sidebar-refresh
-      "q" #'opencode-sidebar-toggle)))
-
 (define-derived-mode opencode-sidebar-mode magit-section-mode "OpenCode Sidebar"
   "Major mode of the opencode session sidebar."
   :interactive nil
   (setq-local truncate-lines nil
               word-wrap t
               mode-line-format nil
-              cursor-in-non-selected-windows nil))
+              cursor-in-non-selected-windows nil)
+  (opencode--evil-setup))
 
 (provide 'opencode-sidebar)
 ;;; opencode-sidebar.el ends here

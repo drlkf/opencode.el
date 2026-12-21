@@ -79,15 +79,6 @@
     "/" 'opencode-insert-slash-command
     "@" 'opencode-add-mention))
 
-(with-eval-after-load 'evil
-  (when (fboundp 'evil-define-key*)
-    (evil-define-key* 'insert opencode-session-mode-map
-      "@" 'opencode-add-mention
-      "/" 'opencode-insert-slash-command)
-    (evil-define-key* 'normal opencode-session-mode-map
-      (kbd "RET") 'opencode-send-input
-      (kbd "C-<return>") 'opencode-queue-input)))
-
 (defvar-local opencode-session-pending-permission nil
   "Pending permission requests for this session buffer, as a list of plists.
 Each plist has keys :id, :session-id, :type, :title, and :marker.
@@ -797,7 +788,7 @@ from a session buffer whatever languages the project uses."
               hs-block-end-regexp nil
               hs-looking-at-block-start-predicate
               (lambda () (and (get-text-property (point) 'opencode-fold)
-                              (looking-at ".*")))
+                         (looking-at ".*")))
               hs-forward-sexp-function
               (lambda (_) (goto-char (get-text-property (point) 'opencode-fold)))
               hs-find-block-beginning-function #'opencode--fold-beginning
@@ -818,7 +809,8 @@ from a session buffer whatever languages the project uses."
   ;; major mode, so a minor mode like `hs-minor-mode' (normal state in
   ;; evil-collection) would override comint's insert state.  Buffer name
   ;; rules are checked first, so always start in insert state.
-  (setq-local evil-buffer-regexps '(("" . insert))))
+  (setq-local evil-buffer-regexps '(("" . insert)))
+  (opencode--evil-setup))
 
 ;; Markdown hides whole fence lines, including their newline, only in view mode.
 (derived-mode-add-parents 'opencode-session-mode '(markdown-ts-view-mode))

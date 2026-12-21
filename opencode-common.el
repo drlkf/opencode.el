@@ -109,6 +109,25 @@ This applies to sessions, the session control buffer and the stats buffer."
   :type 'boolean
   :group 'opencode)
 
+(defcustom opencode-evil-integration t
+  "If non-nil, add evil bindings to opencode's modes.
+They're installed when a mode starts, so to opt out set this to nil
+before opening the first opencode buffer.
+
+To change single keys, use `evil-define-key' on the mode's keymap, like
+`opencode-stats-mode-map'.  Your bindings take precedence over the
+default ones, whenever you make them."
+  :type 'boolean
+  :group 'opencode)
+
+(declare-function opencode-evil-setup-mode "opencode-evil")
+
+(defun opencode--evil-setup ()
+  "Install the evil bindings of the current major mode, if enabled."
+  (when (and opencode-evil-integration (featurep 'evil))
+    (require 'opencode-evil)
+    (opencode-evil-setup-mode major-mode)))
+
 (defcustom opencode-inline-images t
   "If non-nil, display file references to images as the images.
 This applies to backticked paths in assistant text and tool calls,

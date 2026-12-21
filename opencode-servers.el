@@ -510,13 +510,8 @@ runs in the current buffer, if it's still live, with the same
     "SPC" nil))
 
 (define-derived-mode opencode-connection-list-mode special-mode "Connections"
-  "Mode listing the connections to opencode servers.")
-
-(with-eval-after-load 'evil
-  (when (fboundp 'evil-define-key*)
-    (evil-define-key* 'normal opencode-connection-list-mode-map
-      "c" #'opencode-connect
-      "gr" #'opencode-list-connections)))
+  "Mode listing the connections to opencode servers."
+  (opencode--evil-setup))
 
 (defun opencode--connection-status (connection)
   "Return a description of CONNECTION's status."

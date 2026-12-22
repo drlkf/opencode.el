@@ -23,17 +23,30 @@ This package requires Emacs 31.1 as we make use of the excellent recent work on
 tree-sitter grammars, which you can install with =M-x markdown-ts-mode-install-parsers=
 or just answer =y= when you're prompted to install them upon opening your first
 chat session.
-** Emacs use-package
+
+#+html: <details open>
+#+html: <summary><strong>MELPA</strong></summary>
+#+begin_src emacs-lisp
+(use-package opencode
+  :ensure t)
+#+end_src
+#+html: </details>
+
+#+html: <details>
+#+html: <summary><strong>Doom Emacs</strong></summary>
+add to =packages.el= and run =doom sync=
+#+begin_src emacs-lisp
+(package! opencode)
+#+end_src
+#+html: </details>
+
+#+html: <details>
+#+html: <summary><strong>Git</strong></summary>
 #+begin_src emacs-lisp
 (use-package opencode 
   :vc (:url "https://github.com/sczi/opencode.el" :rev :newest))
 #+end_src
-** Doom Emacs
-add to =packages.el= and run =doom sync=
-#+begin_src emacs-lisp
-(package! opencode
-  :recipe (:host github :repo "sczi/opencode.el"))
-#+end_src
+#+html: </details>
 
 * Keybindings
 ** Global Shortcuts

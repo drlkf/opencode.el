@@ -5,6 +5,7 @@
 (require 'etags)
 (require 'opencode)
 (require 'opencode-sessions)
+(require 'opencode-stats)
 (require 'opencode-test-helpers)
 
 (defmacro opencode-session-test--with-stubbed-api (active &rest body)
@@ -161,6 +162,70 @@ OUTPUT is the error message when STATUS is \"error\".  CALL-ID defaults to TOOL.
                        (cons (expand-file-name "opencode-sessions.el"
                                                file-directory)
                              440)))))))
+
+(ert-deftest opencode-read-file-reference-test ()
+  "Resolve the end of the path of a file that was read, preferring the project's."
+  (let* ((root (file-name-as-directory (make-temp-file "opencode-test-" t)))
+         (make (lambda (name)
+                 (let ((file (expand-file-name name root)))
+                   (make-directory (file-name-directory file) t)
+                   (write-region "" nil file nil 'silent)
+                   file)))
+         (a (funcall make "a/contrib/foo.el"))
+         (b (funcall make "b/contrib/foo.el"))
+         (other (funcall make "c/xcontrib/bar.el"))
+         (common (funcall make "d/opencode-common.el")))
+    (unwind-protect
+        (with-opencode-session-test-buffer
+          (should-not (opencode--resolve-mentioned-file "contrib/foo.el"))
+          (opencode--record-read-files (list a b other common "skipped/") root)
+          (should (equal b (opencode--resolve-mentioned-file "contrib/foo.el")))
+          (should (equal b (opencode--resolve-mentioned-file "./foo.el")))
+          (should (equal a (opencode--resolve-mentioned-file "a/contrib/foo.el")))
+          (should-not (opencode--resolve-mentioned-file "contrib/bar.el"))
+          (should-not (opencode--resolve-mentioned-file "contrib/"))
+          (should (equal (expand-file-name "opencode-common.el")
+                         (opencode--resolve-mentioned-file "opencode-common.el")))
+          ;; edit hooks aren't run for files that were only read
+          (should-not (opencode--resolve-file-reference "contrib/foo.el"))
+          ;; reading it again makes it the most recent
+          (opencode--record-read-files '("a/contrib/foo.el") root)
+          (should (equal a (opencode--resolve-mentioned-file "contrib/foo.el")))
+          (delete-file a)
+          (should (equal b (opencode--resolve-mentioned-file "contrib/foo.el"))))
+      (delete-directory root t))))
+
+(ert-deftest opencode-remote-read-file-reference-test ()
+  "Prefer files read on a remote server to project files that may not exist."
+  (with-opencode-session-test-buffer
+    (let ((opencode-servers '((test :tramp "/ssh:host:")))
+          (opencode--project-root "/ssh:host:/project/")
+          (default-directory "/ssh:host:/project/"))
+      (opencode--record-read-files '("/lib/contrib/foo.el" "src/a.el" "/lib/src/a.el"
+                                     "~/b.el")
+                                   default-directory)
+      (should (equal "/ssh:host:/lib/contrib/foo.el"
+                     (opencode--resolve-mentioned-file "contrib/foo.el")))
+      (should (equal "/ssh:host:/project/src/a.el"
+                     (opencode--resolve-mentioned-file "src/a.el")))
+      (should (equal "/ssh:host:/project/b.el"
+                     (opencode--resolve-mentioned-file "b.el"))))))
+
+(ert-deftest opencode-read-tool-paths-test ()
+  "Return the paths read by read calls, also those of Code Mode scripts."
+  (should (equal '("a.el") (opencode--read-tool-paths "read" '((path . "a.el")) nil)))
+  (should-not (opencode--read-tool-paths "read" '((path . "skill://x/SKILL.md")) nil))
+  (should-not (opencode--read-tool-paths "read" nil nil))
+  (should-not (opencode--read-tool-paths "edit" '((path . "a.el")) nil))
+  (should (equal '("b.el")
+                 (opencode--read-tool-paths
+                  "execute" '((code . "x"))
+                  '((toolCalls ((tool . "read") (status . "completed")
+                                (input (path . "b.el")))
+                     ((tool . "read") (status . "error")
+                      (input (path . "c.el")))
+                     ((tool . "grep") (status . "completed")
+                      (input (path . "d.el")))))))))
 
 (ert-deftest opencode-tool-formatter-malformed-input-test ()
   "Show input a tool's formatter can't handle generically, not signal."
@@ -426,6 +491,86 @@ References in reasoning aren't buttons."
         ;; the prompt before it stays hidden
         (should (get-char-property (1- start) 'invisible))
         (should (opencode-session-test--margin-p start))))))
+
+;; Evil is optional
+(defvar opencode-sidebar-mode-map)
+(declare-function evil-define-key* "ext:evil-core")
+(declare-function evil-local-mode "ext:evil-core")
+(declare-function evil-normal-state "ext:evil-states")
+(declare-function evil-normalize-keymaps "ext:evil-core")
+(declare-function opencode-stats--keys-help "opencode-stats")
+
+(defun opencode-session-test--evil-keys (mode &rest keys)
+  "Return the normal state bindings of KEYS in a new buffer in MODE."
+  (with-temp-buffer
+    (funcall mode)
+    (evil-local-mode 1)
+    (evil-normal-state)
+    (evil-normalize-keymaps)
+    (mapcar (lambda (key) (key-binding (kbd key))) keys)))
+
+(ert-deftest opencode-evil-opt-out-test ()
+  "The evil bindings are only installed if enabled when a mode starts."
+  (skip-unless (require 'evil nil t))
+  (let ((opencode-stats-mode-map (define-keymap "w" 'mode-w)))
+    (let ((opencode-evil-integration nil))
+      (should (equal (opencode-session-test--evil-keys 'opencode-stats-mode "w")
+                     '(evil-forward-word-begin))))
+    (should (equal (opencode-session-test--evil-keys 'opencode-stats-mode "w")
+                   '(opencode-stats-week)))))
+
+(ert-deftest opencode-evil-user-bindings-test ()
+  "User evil bindings win, made before or after the defaults are installed."
+  (skip-unless (require 'evil nil t))
+  (require 'opencode-sidebar)
+  (dolist (user-first '(t nil))
+    ;; The parent having evil bindings is like evil-collection's for
+    ;; `magit-section-mode-map'
+    (let* ((parent (make-sparse-keymap))
+           (opencode-sidebar-mode-map (define-keymap :parent parent))
+           (bind (lambda ()
+                   (evil-define-key* 'normal opencode-sidebar-mode-map
+                     "q" nil
+                     "gx" 'user-gx
+                     "w" 'user-w))))
+      (evil-define-key* 'normal parent "q" 'parent-q "P" 'parent-P)
+      (when user-first (funcall bind))
+      (opencode-session-test--evil-keys 'opencode-sidebar-mode)
+      (unless user-first (funcall bind))
+      (should (eq (keymap-parent opencode-sidebar-mode-map) parent))
+      ;; twice, as setup runs in every new buffer
+      (dotimes (_ 2)
+        (should (equal (opencode-session-test--evil-keys
+                        'opencode-sidebar-mode "w" "g x" "g r" "g g" "P")
+                       '(user-w user-gx opencode-sidebar-refresh
+                         evil-goto-first-line parent-P)))
+        (should-not (memq (car (opencode-session-test--evil-keys
+                                'opencode-sidebar-mode "q"))
+                          '(opencode-sidebar-toggle)))))))
+
+(ert-deftest opencode-evil-shell-output-test ()
+  "The shell output buffer's keys work in normal state."
+  (skip-unless (require 'evil nil t))
+  (require 'opencode-sidebar)
+  (should (equal (opencode-session-test--evil-keys
+                  'opencode-shell-output-mode "x" "g r" "q")
+                 '(opencode-shell-output-kill opencode-shell-output-refresh
+                   quit-window))))
+
+(ert-deftest opencode-evil-stats-help-test ()
+  "The stats help line shows evil keys the user rebound."
+  (skip-unless (require 'evil nil t))
+  (let ((opencode-stats-mode-map (copy-keymap opencode-stats-mode-map)))
+    (evil-define-key* 'normal opencode-stats-mode-map
+      "w" 'user-w "W" 'opencode-stats-week)
+    (with-temp-buffer
+      (opencode-stats-mode)
+      (evil-local-mode 1)
+      (evil-normal-state)
+      (let ((help (substring-no-properties (opencode-stats--keys-help))))
+        (should (string-search "W week" help))
+        (should (string-search "m month" help))
+        (should (string-search "g r refresh" help))))))
 
 (ert-deftest opencode-session-before-first-prompt-test ()
   "Fork and revert refuse, without a request, before the first prompt."
@@ -1902,7 +2047,8 @@ Switching agent always records a message, and each switch is a round trip."
       (delete-directory directory t))))
 
 (ert-deftest opencode-session-attachable-file-test ()
-  "Files that look like binaries the server would silently drop can't be attached."
+  "Files that look like binaries the server would silently drop can't be attached.
+No new session is created to add one to."
   (let ((file (make-temp-file "opencode-test")))
     (unwind-protect
         (cl-flet ((with-bytes (bytes)
@@ -1916,6 +2062,11 @@ Switching agent always records a message, and each switch is a round trip."
           (should (with-bytes "RIFF\0\0\0\0WEBPVP8 "))
           (should (with-bytes "\xff\xd8\xff\0"))
           (should-not (with-bytes "binary\0data"))
+          (cl-letf (((symbol-function 'opencode-new-session)
+                     (lambda (&rest _) (error "Created a session"))))
+            (with-temp-buffer
+              (let ((buffer-file-name file))
+                (should-error (opencode-add-file-dwim t) :type 'user-error))))
           (should-not (with-bytes "RIFF\0\0\0\0WAVE"))
           (should-not (with-bytes "\xff\xfe\xfd invalid utf-8"))
           ;; A multibyte character cut in half by the size limit, in any position.

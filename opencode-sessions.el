@@ -25,6 +25,7 @@
 (require 'opencode-edit-hooks)
 (require 'opencode-session-input)
 (require 'opencode-session-output)
+(require 'project)
 (require 'yank-media)
 
 (defun opencode--tab-dispatch ()
@@ -78,15 +79,6 @@
     "C-c C-x c" 'opencode-list-connections
     "/" 'opencode-insert-slash-command
     "@" 'opencode-add-mention))
-
-(with-eval-after-load 'evil
-  (when (fboundp 'evil-define-key*)
-    (evil-define-key* 'insert opencode-session-mode-map
-      "@" 'opencode-add-mention
-      "/" 'opencode-insert-slash-command)
-    (evil-define-key* 'normal opencode-session-mode-map
-      (kbd "RET") 'opencode-send-input
-      (kbd "C-<return>") 'opencode-queue-input)))
 
 (defvar-local opencode-session-pending-permission nil
   "Pending permission requests for this session buffer, as a list of plists.
@@ -819,8 +811,9 @@ from a session buffer whatever languages the project uses."
   (setq-local hs-block-start-regexp "^."
               hs-block-end-regexp nil
               hs-looking-at-block-start-predicate
-              (lambda () (and (get-text-property (point) 'opencode-fold)
-                              (looking-at ".*")))
+              (lambda ()
+                (and (get-text-property (point) 'opencode-fold)
+                     (looking-at ".*")))
               hs-forward-sexp-function
               (lambda (_) (goto-char (get-text-property (point) 'opencode-fold)))
               hs-find-block-beginning-function #'opencode--fold-beginning
@@ -851,7 +844,8 @@ from a session buffer whatever languages the project uses."
   ;; major mode, so a minor mode like `hs-minor-mode' (normal state in
   ;; evil-collection) would override comint's insert state.  Buffer name
   ;; rules are checked first, so always start in insert state.
-  (setq-local evil-buffer-regexps '(("" . insert))))
+  (setq-local evil-buffer-regexps '(("" . insert)))
+  (opencode--evil-setup))
 
 (defun opencode--drop-stray-hidden-fence (text)
   "Return TEXT without a hidden opening fence line it starts with.
@@ -1078,6 +1072,7 @@ buffer shows older messages, see `opencode-load-older-messages'."
                  (alist-get 'id (opencode--default-agent))))
        (when earlier
          (opencode--insert-older-messages-button))
+       (mapc #'opencode--record-message-reads earlier)
        (opencode--replay-session-messages messages .revert.messageID earlier)
        ;; A new session starts on the default agent, with the models chosen
        ;; for each agent where it was opened from.

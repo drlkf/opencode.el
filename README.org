@@ -37,7 +37,8 @@ add to =packages.el= and run =doom sync=
   :recipe (:host github :repo "sczi/opencode.el"))
 #+end_src
 
-* Global Shortcuts
+* Keybindings
+** Global Shortcuts
 :PROPERTIES:
 :CUSTOM_ID: global-shortcuts
 :END:
@@ -62,6 +63,19 @@ I use the following global shortcuts for opencode.el in doom emacs:
       :map ert-results-mode-map
       "o" 'opencode-fix-ert)
 #+end_src
+** Evil
+:PROPERTIES:
+:CUSTOM_ID: evil
+:END:
+If you use evil, we set evil keybindings in some opencode.el modes by default.
+Change or disable them with =evil-define-key= on the mode's keymap, your bindings
+always take precedence:
+#+begin_src elisp
+(with-eval-after-load 'opencode-stats
+  ;; remove a keybinding we set by default
+  (evil-define-key 'normal opencode-stats-mode-map "w" nil))
+#+end_src
+To not have them at all, set =opencode-evil-integration= to nil.
 
 * Connecting
 :PROPERTIES:
@@ -250,6 +264,9 @@ whatever you have =newline= bound to to write multiline prompts.
 - add files to context with =opencode-add-file-dwim=
 - add selected region to context with =opencode-add-region=
 - add function at point to context with =opencode-add-defun=
+- those four commands to add stuff to context will add to the most recently used
+  opencode session by default. when called with a prefix argument they'll start a new
+  session with that context in its prompt
 - start a new session to fix all flycheck errors in the current buffer with
     =opencode-fix-flycheck=, or with a prefix argument it will just fix the
     flycheck errors at point
@@ -361,10 +378,10 @@ define your own sidebar sections with =opencode-sidebar-define-section=.
 | opencode-new-session         | Create a new session. With a prefix argument it will ask for TITLE. Without it will use a default title and then automatically generate one. If CALLBACK is given, it will be called with the session after it is created. If INITIAL-PROMPT is given, it is sent after CALLBACK is called, with FILES attached, which are as for ‘opencode-run-prompt’.  (fn &key TITLE CALLBACK INITIAL-PROMPT FILES)                                                                             |
 | opencode-select-idle         | Select a session that hasn’t been visited since it went idle.                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | opencode-visit-last-idle     | Open the most recent session to notify as idle.                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| opencode-add-file-dwim       | If in Dired, add all marked files, or file at point if none marked. Otherwise add the current buffer’s file. Otherwise prompt for file in current project.                                                                                                                                                                                                                                                                                                                          |
-| opencode-add-region          | Add the active region to context. If the buffer visits a file, the region is sent with its file name and line numbers.                                                                                                                                                                                                                                                                                                                                                              |
-| opencode-add-defun           | Add the defun at point to context, as a region. If the buffer visits a file, the defun is sent with its file name and line numbers.                                                                                                                                                                                                                                                                                                                                                 |
-| opencode-add-buffer-dwim     | Add current buffer or prompt for one to add.                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| opencode-add-file-dwim       | If in Dired, add all marked files, or file at point if none marked. Otherwise add the current buffer’s file. Otherwise prompt for file in current project. With a prefix argument NEW-SESSION, add them to a new session.                                                                                                                                                                                                                                                           |
+| opencode-add-region          | Add the active region to context. If the buffer visits a file, the region is sent with its file name and line numbers.  With a prefix argument NEW-SESSION, add it to a new session.                                                                                                                                                                                                                                                                                                |
+| opencode-add-defun           | Add the defun at point to context, as a region. If the buffer visits a file, the defun is sent with its file name and line numbers.  With a prefix argument NEW-SESSION, add it to a new session.                                                                                                                                                                                                                                                                                   |
+| opencode-add-buffer-dwim     | Add current buffer or prompt for one to add. With a prefix argument NEW-SESSION, add it to a new session.                                                                                                                                                                                                                                                                                                                                                                           |
 | opencode-fix-flycheck        | Start a new opencode session to fix the current buffer’s Flycheck errors. With a prefix argument AT-POINT, only fix the errors at point.                                                                                                                                                                                                                                                                                                                                            |
 | opencode-reload-locations    | Make the server resolve the project of each directory again. Run this after a directory’s project changes, such as on ‘git init’, its first commit or adding a remote.                                                                                                                                                                                                                                                                                                              |
 | opencode-unrevert-all        | Unrevert all reverted messages in the current session.                                                                                                                                                                                                                                                                                                                                                                                                                              |

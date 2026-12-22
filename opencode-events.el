@@ -183,6 +183,7 @@ INTERRUPTED means it was interrupted rather than finishing on its own."
            (opencode--redisplay-session-control-buffers))
           (session.deleted
            (run-hook-with-args 'opencode-session-deleted-functions .sessionID)
+           (remhash .sessionID opencode--subagent-parents)
            (opencode--redisplay-session-control-buffers)
            (opencode--with-session-buffer .sessionID
              (delete-process)))
@@ -191,7 +192,15 @@ INTERRUPTED means it was interrupted rather than finishing on its own."
              (when (opencode--session-moved data)
                (opencode-sidebar-session-moved)))
            (opencode--redisplay-session-control-buffers))
-          ((session.created session.archived session.unarchived session.forked)
+          (session.created
+           (when .parentID
+             (puthash .sessionID
+                      (cons .parentID
+                            (file-name-as-directory
+                             (opencode--from-server-path .location.directory)))
+                      opencode--subagent-parents))
+           (opencode--redisplay-session-control-buffers))
+          ((session.archived session.unarchived session.forked)
            (opencode--redisplay-session-control-buffers))
           (session.agent.selected
            (opencode--with-session-buffer .sessionID
@@ -225,6 +234,8 @@ INTERRUPTED means it was interrupted rather than finishing on its own."
              (when (equal (plist-get call :name) "shell")
                (opencode-sidebar-jobs-changed))
              (when (eq type 'session.tool.success)
+               (opencode--record-session-reads
+                .sessionID (plist-get call :name) (plist-get call :input) .metadata)
                (opencode--with-session-buffer .sessionID
                  (when (opencode--record-todos (plist-get call :name) (plist-get call :input))
                    (opencode-sidebar-session-changed)))

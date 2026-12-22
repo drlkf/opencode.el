@@ -120,20 +120,6 @@ The table's copy may be stale, like from before a revert was staged."
     "C-c C-x p" 'opencode-prev-connection
     "C-c C-x c" 'opencode-list-connections))
 
-(with-eval-after-load 'evil
-  (when (and (fboundp 'evil-define-key*)
-             (fboundp 'evil-make-overriding-map))
-    (evil-make-overriding-map opencode-session-control-mode-map 'normal)
-    (evil-define-key* 'normal opencode-session-control-mode-map
-      "gv" #'opencode-session-control-toggle-verbose)
-    (evil-define-key* 'visual opencode-session-control-mode-map
-      "x" (opencode--session-control-command #'opencode-kill-session
-                                             "Deleted" "Delete")
-      "a" (opencode--session-control-command #'opencode-archive-session
-                                             "Archived")
-      "u" (opencode--session-control-command #'opencode-unarchive-session
-                                             "Unarchived"))))
-
 (defvar-local opencode-session-control-verbose nil
   "Toggle whether to display subagents in session control buffer.")
 
@@ -161,7 +147,8 @@ The table's copy may be stale, like from before a revert was staged."
   (add-hook 'pre-redisplay-functions
             #'opencode--session-control-update-usage nil t)
   (add-hook 'window-size-change-functions
-            #'opencode--session-control-window-size-change nil t))
+            #'opencode--session-control-window-size-change nil t)
+  (opencode--evil-setup))
 
 (defun opencode-session-control-toggle-verbose ()
   "Toggle verbose mode in session control buffer."

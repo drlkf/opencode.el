@@ -1253,21 +1253,8 @@ stats to it.
   (setq-local revert-buffer-function (lambda (&rest _) (opencode-stats--load))
               truncate-lines t
               doom-real-buffer-p t)
-  (add-hook 'window-size-change-functions #'opencode-stats--window-size-changed nil t))
-
-(with-eval-after-load 'evil
-  (when (fboundp 'evil-define-key*)
-    (evil-define-key* 'normal opencode-stats-mode-map
-      "w" #'opencode-stats-week
-      "m" #'opencode-stats-month
-      "y" #'opencode-stats-year
-      "a" #'opencode-stats-all
-      "D" #'opencode-stats-days
-      "p" #'opencode-stats-toggle-project
-      "t" #'opencode-stats-cycle-metric
-      "l" #'opencode-stats-back
-      "gr" #'revert-buffer
-      "q" #'quit-window)))
+  (add-hook 'window-size-change-functions #'opencode-stats--window-size-changed nil t)
+  (opencode--evil-setup))
 
 (defun opencode-stats--buffer (connection)
   "Return the stats buffer of CONNECTION's server, creating it if needed."

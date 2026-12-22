@@ -92,6 +92,37 @@ Return non-nil if it was."
     (setq opencode-session-todos (opencode--parse-todos (alist-get 'todos input)))
     t))
 
+(defvar opencode--subagent-parents (make-hash-table :test 'equal)
+  "Hash table of subagents' session ids to (PARENT-ID . DIRECTORY).
+DIRECTORY is the subagent's own, as a file name on its host.  Only has those
+created while connected.")
+
+(defun opencode--record-session-reads (session-id tool input metadata)
+  "Record the files read by SESSION-ID's completed TOOL call.
+INPUT is the input of the call, and METADATA its result metadata.  They're
+recorded in the buffers of the session and those it's a subagent of, as
+those mention files their subagents read."
+  (when-let* ((paths (opencode--read-tool-paths tool input metadata)))
+    (opencode--with-session-buffer session-id
+      (opencode--record-read-files paths default-directory))
+    (let* ((parent (gethash session-id opencode--subagent-parents))
+           (directory (cdr parent)))
+      (while parent
+        (opencode--with-session-buffer (car parent)
+          (opencode--record-read-files paths directory))
+        (setq parent (gethash (car parent) opencode--subagent-parents))))))
+
+(defun opencode--record-message-reads (message)
+  "Record the files read by the tool calls of past MESSAGE of the session."
+  (when (equal "assistant" (alist-get 'type message))
+    (dolist (item (alist-get 'content message))
+      (let-alist item
+        (when (and (equal "tool" .type) (equal "completed" .state.status))
+          (opencode--record-read-files
+           (opencode--read-tool-paths
+            .name (opencode--migrate-tool-input .state.input) .state.metadata)
+           default-directory))))))
+
 (defvar-local opencode--table-scan-marker nil
   "Marker at the unprocessed Markdown in the current assistant text part.")
 
@@ -1429,6 +1460,7 @@ Calls not yet finished are recorded so that later events finish them."
 
 (defun opencode--replay-assistant-message (message)
   "Display the assistant MESSAGE, as its blocks are when streamed."
+  (opencode--record-message-reads message)
   (let-alist message
     (unless .time.completed
       (push .id opencode--replayed-unfinished-messages))

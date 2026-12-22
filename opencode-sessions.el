@@ -788,8 +788,9 @@ from a session buffer whatever languages the project uses."
   (setq-local hs-block-start-regexp "^."
               hs-block-end-regexp nil
               hs-looking-at-block-start-predicate
-              (lambda () (and (get-text-property (point) 'opencode-fold)
-                         (looking-at ".*")))
+              (lambda ()
+                (and (get-text-property (point) 'opencode-fold)
+                     (looking-at ".*")))
               hs-forward-sexp-function
               (lambda (_) (goto-char (get-text-property (point) 'opencode-fold)))
               hs-find-block-beginning-function #'opencode--fold-beginning
@@ -1042,6 +1043,7 @@ buffer shows older messages, see `opencode-load-older-messages'."
                  (alist-get 'id (opencode--default-agent))))
        (when earlier
          (opencode--insert-older-messages-button))
+       (mapc #'opencode--record-message-reads earlier)
        (opencode--replay-session-messages messages .revert.messageID earlier)
        ;; A new session starts on the default agent, with the models chosen
        ;; for each agent where it was opened from.

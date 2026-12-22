@@ -329,6 +329,72 @@ connection to expand."
                  (list (expand-file-name file (opencode--project-root))
                        (expand-file-name file default-directory)))))))
 
+(defvar-local opencode--read-files nil
+  "Hash table of the files the session and its subagents read, or nil.
+It maps file names without directory to lists of absolute paths, the most
+recently read first.")
+
+(defun opencode--read-tool-paths (tool input metadata)
+  "Return the paths a completed call of TOOL with INPUT read, if any.
+Those Code Mode scripts read are in the METADATA of their call."
+  (seq-filter
+   (lambda (path)
+     (and (stringp path)
+          ;; like those of builtin skills
+          (not (string-match-p "\\`[a-z]+://" path))))
+   (pcase tool
+     ("read" (list (alist-get 'path input)))
+     ("execute"
+      (cl-loop for call in (alist-get 'toolCalls metadata)
+               when (and (equal "read" (alist-get 'tool call))
+                         (equal "completed" (alist-get 'status call)))
+               collect (map-nested-elt call '(input path)))))))
+
+(defun opencode--record-read-files (paths directory)
+  "Record that the current buffer's session read PATHS from the server.
+Relative ones are in DIRECTORY."
+  (dolist (path paths)
+    ;; ~ isn't expanded for a remote server, as that needs a connection
+    (unless (and (string-prefix-p "~" path) (opencode--tramp-prefix))
+      (let* ((path (if (file-name-absolute-p path)
+                       (expand-file-name (opencode--from-server-path path))
+                     (expand-file-name path directory)))
+             (name (file-name-nondirectory path)))
+        (unless (string-empty-p name)
+          (unless opencode--read-files
+            (setq opencode--read-files (make-hash-table :test 'equal)))
+          (puthash name
+                   (cons path (delete path (gethash name opencode--read-files)))
+                   opencode--read-files))))))
+
+(defun opencode--find-read-file (file)
+  "Return the most recently read file whose path ends in relative FILE, or nil.
+It must still exist, which isn't checked for a remote one, as in
+`opencode--resolve-file-reference'."
+  (when (and opencode--read-files (not (file-name-absolute-p file)))
+    (let* ((file (string-remove-prefix "./" file))
+           (suffix (concat "/" file)))
+      (seq-find (lambda (path)
+                  (and (string-suffix-p suffix path)
+                       (or (file-remote-p path)
+                           (and (file-exists-p path)
+                                (not (file-directory-p path))))))
+                (gethash (file-name-nondirectory file) opencode--read-files)))))
+
+(defun opencode--resolve-mentioned-file (file)
+  "Return the absolute path of FILE mentioned in output, or nil.
+It's a file in the project, else one that was read, whose path FILE can be
+just the end of.  As it's not known if a remote file exists, one that was
+read is preferred to one in the project that wasn't."
+  (let ((resolved (opencode--resolve-file-reference file)))
+    (if (and resolved
+             (or (not (opencode--tramp-prefix))
+                 (and opencode--read-files
+                      (member resolved (gethash (file-name-nondirectory resolved)
+                                                opencode--read-files)))))
+        resolved
+      (or (opencode--find-read-file file) resolved))))
+
 (defun opencode--visit-file-location (location)
   "Open LOCATION in another window."
   (let ((file (car location))
@@ -390,7 +456,7 @@ References to images are displayed as the image, see `opencode-inline-images'."
                (line (if line-string
                          (string-to-number line-string)
                        1))
-               (path (opencode--resolve-file-reference file))
+               (path (opencode--resolve-mentioned-file file))
                (image nil))
           (when (and path (not (button-at match-beg)))
             (setq image (opencode--inline-image path))
@@ -400,9 +466,11 @@ References to images are displayed as the image, see `opencode-inline-images'."
              'action #'opencode--visit-file-location
              'button-data (cons path line)
              'follow-link t
-             'help-echo (if line-string
-                            (format "Open %s:%d in another window" file line)
-                          (format "Open %s in another window" file))
+             ;; FILE may be just the end of the path
+             'help-echo (let ((file (opencode--relative-path-for-display path)))
+                          (if line-string
+                              (format "Open %s:%d in another window" file line)
+                            (format "Open %s in another window" file)))
              'mouse-face (if image
                              'opencode-image-reference-highlight
                            'highlight))

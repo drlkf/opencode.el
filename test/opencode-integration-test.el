@@ -207,6 +207,21 @@ Today's stats list its sessions with their steps, and RET opens one."
     (search-forward "read pixel.png\n```text\n")
     (should (eq (car-safe (get-text-property (point) 'display)) 'image))))
 
+(defun opencode-integration-test--library ()
+  "Make a file outside of any project, and return its path."
+  (let ((file (file-name-concat opencode-test--root "library" "contrib" "lib.el")))
+    (make-directory (file-name-directory file) t)
+    (with-temp-file file (insert "1\n2\n"))
+    file))
+
+(defun opencode-integration-test--link (text)
+  "Return the (FILE . LINE) that the last code span of TEXT links to, or nil."
+  (save-excursion
+    (goto-char (point-max))
+    (search-backward (concat "`" text "`"))
+    (when-let* ((button (button-at (1+ (point)))))
+      (button-get button 'button-data))))
+
 (defun opencode-test--pending-display ()
   "Return the text displayed before the pending input, or nil."
   (when opencode--pending-input-overlay
@@ -320,15 +335,20 @@ Killing the session deletes it on the server, and kills its buffer."
     (should (string-suffix-p "Partial answer\n\nInterrupted\n\n❯ " (opencode-test-output)))
     ;; with subagents; the aborted request is no longer held
     (setq opencode-test-llm-held nil)
-    (let ((reply (lambda (body)
-                   (if (string-search "You are a subagent"
-                                      (opencode-test-llm-user-text body))
-                       '("Child working" (:hold))
-                     "Started"))))
+    (let* ((library (opencode-integration-test--library))
+           (reply (lambda (body)
+                    (cond
+                     ((not (string-search "You are a subagent"
+                                          (opencode-test-llm-user-text body)))
+                      "Started")
+                     ((seq-some (lambda (message) (equal "tool" (alist-get 'role message)))
+                                (alist-get 'messages body))
+                      '("Child working" (:hold)))
+                     (t `((:tool "read" ((path . ,library)))))))))
       (opencode-test-llm-reply
        '((:tool "subagent" ((agent . "general") (description . "Long task")
                             (prompt . "Work slowly"))))
-       reply reply))
+       reply reply reply))
     (opencode-test-send "Spawn a subagent")
     (opencode-test-llm-wait-held)
     (let ((child (opencode-test-wait-until
@@ -340,12 +360,15 @@ Killing the session deletes it on the server, and kills its buffer."
                             opencode-test-events))))
       (should-not (opencode-test-event-p "session.execution.interrupted" child))
       ;; The parent is told its subagent was cancelled
-      (opencode-test-llm-reply "Subagent cancelled")
+      (opencode-test-llm-reply "Subagent cancelled, see `contrib/lib.el:2`")
       (let ((since (length opencode-test-events)))
         (opencode-abort-session '(4))
         (opencode-test-wait-until
          (opencode-test-event-p "session.execution.interrupted" child))
         (opencode-test-wait-finished since))
+      ;; it links to the file outside the project that the subagent read
+      (should (string-suffix-p "/library/contrib/lib.el"
+                               (car (opencode-integration-test--link "contrib/lib.el:2"))))
       (should (string-search "state=\"cancelled\""
                              (opencode-test-llm-user-text
                               (car (last opencode-test-llm-requests))))))
@@ -502,6 +525,13 @@ that of a new session."
                            (opencode-test-output)))
     (should (opencode-test-error-p "File not found"))
     (should (opencode-test-visible-p "File not found"))
+    ;; a file outside the project, linked by the end of its path
+    (let ((library (opencode-integration-test--library)))
+      (opencode-test-llm-reply `((:tool "read" ((path . ,library))))
+                               "It's in `contrib/lib.el:2`.")
+      (opencode-test-send "Where is it?")
+      (should (equal (cons library 2)
+                     (opencode-integration-test--link "contrib/lib.el:2"))))
     ;; shell tools
     (opencode-test-llm-reply '((:tool "shell" ((command . "echo fine"))))
                              '((:tool "shell" ((command . "echo oops; exit 3"))))
@@ -524,10 +554,13 @@ that of a new session."
       (should (equal requests (length opencode-test-llm-requests))))
     ;; all the same once reloaded
     (let ((live (opencode-test-output)))
+      ;; as when it's opened again
+      (setq opencode--read-files nil)
       (opencode--reload-session)
       (opencode-test-wait-until (and (opencode-test-at-prompt-p)
                                      (string-search "❯ !echo bad" (opencode-test-output))))
       (should (equal live (opencode-test-output)))
+      (should (opencode-integration-test--link "contrib/lib.el:2"))
       (should (opencode-test-folded-p "Let me read it"))
       (should (opencode-test-folded-p "echo fine"))
       (should (opencode-test-visible-p "+BETA"))

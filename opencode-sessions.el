@@ -741,7 +741,10 @@ from a session buffer whatever languages the project uses."
               left-margin-width (1+ left-margin-width))
   ;; Set up Markdown's font-lock without replacing comint as the major
   ;; mode (and losing its process, prompt, and input handling).
-  (setq-local markdown-hide-markup t
+  ;; Skipped fontification on input shows hidden markup, like fences,
+  ;; until redisplay catches up (Doom enables it globally).
+  (setq-local redisplay-skip-fontification-on-input nil
+              markdown-hide-markup t
               markdown-fontify-code-blocks-natively t
               markdown-table-at-point-p-function #'gfm--table-at-point-p)
   (add-hook 'syntax-propertize-extend-region-functions

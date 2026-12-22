@@ -453,8 +453,12 @@ changes the file, and its diff is shown.  A tool that fails shows its
 error.  A shell command's output is shown if it fails, and folded
 otherwise.  A user's shell command shows its output, as an error if it
 fails, and isn't sent to the LLM.  The session is shown the same when
-reloaded from the server as it was live."
-  (opencode-test-with-session '(("a.txt" . "alpha\nbeta\n") ("b.txt" . "gamma\n"))
+reloaded from the server as it was live.
+
+Files and defuns are added to its prompt, or with a prefix argument to
+that of a new session."
+  (opencode-test-with-session '(("a.txt" . "alpha\nbeta\n") ("b.txt" . "gamma\n")
+                                ("c.el" . "(defun c ()\n  1)\n\n(defun d ()\n  2)\n"))
     ;; reasoning and a read
     (opencode-test-llm-reply
      '((:reasoning "Let me read it\nto see") (:tool "read" ((path . "a.txt"))))
@@ -528,7 +532,45 @@ reloaded from the server as it was live."
       (should (opencode-test-folded-p "echo fine"))
       (should (opencode-test-visible-p "+BETA"))
       (should (opencode-test-error-p "File not found"))
-      (should (opencode-test-error-p "bad")))))
+      (should (opencode-test-error-p "bad")))
+    ;; adding context to it, or to a new session
+    (let* ((session (current-buffer))
+           (project default-directory)
+           (sessions (opencode-connection-session-buffers opencode-test--connection))
+           (source (find-file-noselect "c.el"))
+           (dired (dired-noselect project)))
+      (cl-flet* ((input (buffer)
+                   (with-current-buffer buffer
+                     (car (opencode--input-text-and-parts
+                           (process-mark (get-buffer-process buffer)) (point-max)))))
+                 (add-to-new (command)
+                   ;; Return the input of the one session COMMAND creates
+                   (let ((old (hash-table-values sessions))
+                         (current-prefix-arg '(4))
+                         new)
+                     (call-interactively command)
+                     (opencode-test-wait-until
+                      (and (setq new (car (seq-difference (hash-table-values sessions) old)))
+                           (not (string-empty-p (input new)))))
+                     (should (= (1+ (length old)) (hash-table-count sessions)))
+                     (should (equal project (buffer-local-value 'default-directory new)))
+                     (input new))))
+        (unwind-protect
+            (progn
+              (with-current-buffer dired
+                (dired-mark-files-regexp "\\.txt\\'")
+                (should (equal "`a.txt``b.txt`" (add-to-new #'opencode-add-file-dwim))))
+              (with-current-buffer source
+                (emacs-lisp-mode)
+                (goto-char (point-max))
+                (forward-line -1)
+                (should (equal "`c.el:4-5`" (add-to-new #'opencode-add-defun)))
+                (should (equal "" (input session)))
+                (setq opencode-last-session-buffer session)
+                (call-interactively #'opencode-add-defun)
+                (should (equal "`c.el:4-5`" (input session)))))
+          (kill-buffer source)
+          (kill-buffer dired))))))
 
 (ert-deftest opencode-integration-ask-user-test ()
   "The LLM's questions and tools' permissions are asked of the user.

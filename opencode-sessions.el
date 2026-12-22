@@ -25,6 +25,7 @@
 (require 'opencode-edit-hooks)
 (require 'opencode-session-input)
 (require 'opencode-session-output)
+(require 'project)
 (require 'yank-media)
 
 (defun opencode--tab-dispatch ()

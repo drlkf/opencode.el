@@ -1919,7 +1919,8 @@ Switching agent always records a message, and each switch is a round trip."
       (delete-directory directory t))))
 
 (ert-deftest opencode-session-attachable-file-test ()
-  "Files that look like binaries the server would silently drop can't be attached."
+  "Files that look like binaries the server would silently drop can't be attached.
+No new session is created to add one to."
   (let ((file (make-temp-file "opencode-test")))
     (unwind-protect
         (cl-flet ((with-bytes (bytes)
@@ -1933,6 +1934,11 @@ Switching agent always records a message, and each switch is a round trip."
           (should (with-bytes "RIFF\0\0\0\0WEBPVP8 "))
           (should (with-bytes "\xff\xd8\xff\0"))
           (should-not (with-bytes "binary\0data"))
+          (cl-letf (((symbol-function 'opencode-new-session)
+                     (lambda (&rest _) (error "Created a session"))))
+            (with-temp-buffer
+              (let ((buffer-file-name file))
+                (should-error (opencode-add-file-dwim t) :type 'user-error))))
           (should-not (with-bytes "RIFF\0\0\0\0WAVE"))
           (should-not (with-bytes "\xff\xfe\xfd invalid utf-8"))
           ;; A multibyte character cut in half by the size limit, in any position.

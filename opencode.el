@@ -18,6 +18,7 @@
 
 ;;; Code:
 
+(require 'dired)
 (require 'json)
 (require 'magit-git)
 (require 'magit-process)
@@ -31,6 +32,7 @@
 (require 'opencode-forms)
 (require 'opencode-servers)
 (require 'opencode-session-control)
+(require 'opencode-session-input)
 (require 'opencode-sessions)
 (require 'plz-event-source)
 (require 'project)
@@ -255,6 +257,181 @@ attached, which are as for `opencode-run-prompt'."
                               (insert "\n")
                               (opencode--insert-label (alist-get 'name (cdr part)) part))
                             (comint-send-input)))))))))))
+
+(defun opencode--in-session (new-session fn)
+  "Call FN at the prompt of the last used session.
+If NEW-SESSION is non-nil, open a new session in `default-directory' and
+call FN at its prompt instead, once it's loaded."
+  (if new-session
+      (opencode-new-session
+       :callback (lambda (_session)
+                   (goto-char (point-max))
+                   (funcall fn)))
+    (opencode--with-last-session
+      (funcall fn))))
+
+(defun opencode--read-project-file (&optional directories)
+  "Read a file of the current project to add to context.
+If DIRECTORIES is non-nil, read a directory instead."
+  (let* ((project (project-current t))
+         (root (project-root project))
+         (all-files (project-files project)))
+    (project--read-file-name
+     project
+     "Add to context"
+     (if directories
+         (delete root
+                 (delete-dups
+                  (cons
+                   (concat root "./")
+                   (mapcar #'file-name-directory all-files))))
+       all-files)
+     nil
+     'file-name-history)))
+
+(defun opencode-add-file (&optional file prompt-directories)
+  "Add a FILE to context, or prompt for file in current project.
+With a prefix argument (PROMPT-DIRECTORIES), show directories instead of files."
+  (interactive (list nil current-prefix-arg))
+  (opencode--with-last-session
+    (opencode--add-file-to-context
+     (or file (opencode--read-project-file prompt-directories)))))
+
+(defun opencode-add-file-dwim (&optional new-session)
+  "If in Dired, add all marked files, or file at point if none marked.
+Otherwise add the current buffer's file.
+Otherwise prompt for file in current project.
+With a prefix argument NEW-SESSION, add them to a new session."
+  (interactive "P")
+  (let ((files (if (derived-mode-p 'dired-mode)
+                   (or (dired-get-marked-files)
+                       (user-error "No file at point, and no marked files"))
+                 (ensure-list (buffer-file-name)))))
+    (if (not new-session)
+        (mapc #'opencode-add-file (or files '(nil)))
+      ;; Anything that can fail or quit is done before creating the session
+      (unless files
+        (setq files (list (opencode--read-project-file))))
+      (dolist (file files)
+        (unless (opencode--attachable-file-p file)
+          (user-error "Can't attach %s: unsupported file type" file)))
+      (opencode--in-session
+       t (lambda () (mapc #'opencode--add-file-to-context files))))))
+
+(defun opencode-add-buffer-dwim (&optional new-session)
+  "Add current buffer or prompt for one to add.
+With a prefix argument NEW-SESSION, add it to a new session."
+  (interactive "P")
+  (let* ((buffer (if opencode-session-id
+                     (read-buffer "Add to context: ")
+                   (buffer-name)))
+         (part (opencode--text-attachment
+                (with-current-buffer buffer
+                  (buffer-substring-no-properties (point-min) (point-max)))
+                buffer)))
+    (opencode--in-session
+     new-session (lambda () (opencode--insert-label buffer part)))))
+
+(defun opencode--region-location (beg end)
+  "Return (END START-LINE START-COL END-LINE END-COL) for BEG to END.
+An END at the start of a line is moved back over the preceding newline,
+so the returned END is where the region's text should stop.  Columns
+are 1-based and the end column is that of the last included character.
+A column is nil when its side of the region is on a line boundary."
+  (save-excursion
+    (when (and (< beg end) (eq (char-before end) ?\n))
+      (cl-decf end))
+    (goto-char beg)
+    (let ((start-line (line-number-at-pos nil t))
+          (start-col (unless (bolp) (1+ (- (point) (line-beginning-position))))))
+      (goto-char end)
+      (list end start-line start-col
+            (line-number-at-pos nil t)
+            (unless (eolp) (- (point) (line-beginning-position)))))))
+
+(defun opencode--region-with-line-numbers (beg end file path)
+  "Return (LABEL . TEXT) for the region BEG to END of FILE, shown as PATH.
+FILE is the path on the server.  TEXT is formatted like the output of the
+read tool."
+  (pcase-let* ((`(,end ,sl ,sc ,el ,ec) (opencode--region-location beg end))
+               (lines (split-string (buffer-substring-no-properties beg end)
+                                    "\n"))
+               (`(,range . ,location)
+                (cond ((not (or sc ec))
+                       (cons (format "lines %d-%d" sl el)
+                             (if (= sl el)
+                                 (format "%d" sl)
+                               (format "%d-%d" sl el))))
+                      ((= sl el)
+                       (let ((sc (or sc 1))
+                             (ec (or ec (save-excursion
+                                          (goto-char end)
+                                          (- (point) (line-beginning-position))))))
+                         (cons (format "line %d columns %d-%d" sl sc ec)
+                               (format "%d:%d-%d" sl sc ec))))
+                      (t
+                       (cons (format "from line %d%s to line %d%s"
+                                     sl (if sc (format " column %d" sc) "")
+                                     el (if ec (format " column %d" ec) ""))
+                             (format "%d%s-%d%s"
+                                     sl (if sc (format ":%d" sc) "")
+                                     el (if ec (format ":%d" ec) ""))))))
+               (label (concat path ":" location)))
+    (cons label
+          (mapconcat #'identity
+                     (cons (format "Read file %s, %s" file range)
+                           (seq-map-indexed
+                            (lambda (line i) (format "%d: %s" (+ sl i) line))
+                            lines))
+                     "\n"))))
+
+(defun opencode--add-region-text (beg end &optional new-session)
+  "Add the text from BEG to END of the current buffer to context.
+If the buffer visits a file, the text is sent with its file name and
+line numbers, if it's on the host of the session's server.  It's added
+to a new session if NEW-SESSION is non-nil."
+  (let ((source (current-buffer))
+        (file buffer-file-name)
+        ;; The buffer can be edited while waiting for a new session
+        (beg (copy-marker beg))
+        (end (copy-marker end)))
+    (opencode--in-session
+     new-session
+     (lambda ()
+       (pcase-let* ((server-file (and file (opencode--to-server-path file)))
+                    (path (and server-file (opencode--relative-path-for-display file)))
+                    (`(,name . ,text)
+                     (with-current-buffer source
+                       (if server-file
+                           (opencode--region-with-line-numbers beg end server-file path)
+                         (let ((region (buffer-substring-no-properties beg end)))
+                           (cons (format "region: %s"
+                                         (truncate-string-to-width
+                                          (replace-regexp-in-string
+                                           "[ \t\n\r]+" " " (string-trim region))
+                                          24 0 nil (truncate-string-ellipsis)))
+                                 region))))))
+         (opencode--insert-label name (opencode--text-attachment text name)))))))
+
+(defun opencode-add-region (&optional new-session)
+  "Add the active region to context.
+If the buffer visits a file, the region is sent with its file name and
+line numbers.  With a prefix argument NEW-SESSION, add it to a new
+session."
+  (interactive "P")
+  (unless (use-region-p)
+    (user-error "No active region"))
+  (opencode--add-region-text (region-beginning) (region-end) new-session))
+
+(defun opencode-add-defun (&optional new-session)
+  "Add the defun at point to context, as a region.
+If the buffer visits a file, the defun is sent with its file name and
+line numbers.  With a prefix argument NEW-SESSION, add it to a new
+session."
+  (interactive "P")
+  (pcase (bounds-of-thing-at-point 'defun)
+    (`(,beg . ,end) (opencode--add-region-text beg end new-session))
+    (_ (user-error "No defun at point"))))
 
 ;;;###autoload
 (cl-defun opencode-run-prompt (prompt &key files directory agent model title
